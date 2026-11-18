@@ -16,6 +16,9 @@ const float SCALE2_COUNTS_PER_G = 1.0f;
 const uint32_t HX_SETTLE_MS = 450;
 // 두 HX711이 준비되기를 기다리는 최대 시간
 const uint32_t HX_READY_TIMEOUT_MS = 500;
+// 온도 보상 시험값: 영점 잡을 때보다 1°C 올라가면 영점이 이만큼(g) 올라간다고 보고 뺀다.
+// 50kg × 4 세트, 1라인에서 잰 값 (2026-11-18, 1°C에 30g대). test_live에서만 쓴다. [실물 확인]
+const float TEMP_COMP_G_PER_C = 35.0f;
 
 // ---- RTC ----
 const uint8_t I2C_ADDR_DS3231  = 0x68;
