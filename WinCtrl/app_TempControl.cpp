@@ -141,8 +141,8 @@ void TempControl::updateTrend(uint32_t now, bool paused) {
         _lastDecisionMs = now;
         _streak = 0;
     }
-    // 우리 움직임과 상관없는 역전(해, 구름: 열원이 바뀜)은 아직 아무것도 하지 않는다.
-    // 열원 변화는 따로 다룰 방법을 정한 뒤 넣는다 (2026-11-28, 지금은 바람에 따른 반응 속도만)
+    // 우리 움직임과 상관없는 역전(해, 구름)은 여기서 따로 하는 일이 없다. 해, 구름은 알아내지 않고
+    // 그것이 만든 온도 변화를 예측 온도, 방향 보기, 기울기에 따른 빠른 판단으로 따라간다 (2026-12-02 결정)
 }
 
 int16_t TempControl::toTemp(int32_t ua, const TempSettings& t) {

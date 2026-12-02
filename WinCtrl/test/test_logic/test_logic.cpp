@@ -371,7 +371,8 @@ static void test_trend_hold_after_our_move() {
     (void)revAt;
 }
 
-// 움직이지 않았는데 흐름이 거꾸로 바뀜(해가 남): 열원 변화는 아직 다루지 않으므로 주기대로 판단
+// 움직이지 않았는데 흐름이 거꾸로 바뀜(해가 남): 역전 자체로는 아무것도 하지 않고 주기대로 판단
+// (해, 구름은 따로 알아내지 않고 온도 변화로만 대응, 2026-12-02 결정)
 static void test_trend_outside_change_waits_period() {
     House h;
     h.t.periodS = 600; h.tc.setSettings(h.t);
