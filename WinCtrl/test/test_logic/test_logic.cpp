@@ -1,5 +1,6 @@
 // 화면 글자, 에러 저장, 센서 판정, 온도제어, Dispatcher를 PC에서 시험한다.
 #include <cstring>
+#include <cmath>
 #include "../minitest.h"
 #include "../../io_Format.h"
 #include "../../ErrorLog.h"
@@ -400,6 +401,56 @@ static void test_gain_follows_wind() {
 
     House none;                                              // 측정이 없으면 기존 단계 방식
     CHECK(none.tc.gain() == 0 && none.tc.periodMs() == 300000);
+}
+
+// 효과가 오는 방향 보기 (2026-12-02): 움직이고 3분 뒤에도 기울기가 노린 쪽으로 꺾이지 않으면
+// 5분을 다 기다리지 않고 다시 움직인다. 꺾이고 있으면 5분까지 기다린다
+struct EffectRig {
+    TempControl tc;
+    TempSettings ts;
+    TempControl::WinView v[2];
+    Job jobs[2];
+    uint32_t t = 0, moved = 0, again = 0;
+    EffectRig() {
+        SettingsRules::defaultsTemp(ts);
+        ts.aheadMin = 0; ts.periodS = 60; ts.slopeMin = 3;   // 설정 28.0 ± 0.5
+        tc.setSettings(ts);
+        tc.begin(0);
+        for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 0; v[i].limit = 18000; }
+    }
+    // 움직이기 전에는 pre(초), 첫 움직임 뒤에는 post(움직인 뒤 초)로 온도(0.1도)를 준다.
+    // 첫 움직임과 그다음 움직임 시각을 잰다
+    template <class F, class G> void run(uint32_t untilMs, F pre, G post) {
+        for (; t <= untilMs; t += 1000) {
+            int16_t T = moved ? post((t - moved) / 1000.0 / 60.0) : pre(t / 1000.0 / 60.0);
+            uint8_t n = tc.tick(t, true, T, false, v, jobs);
+            if (!n) continue;
+            for (uint8_t k = 0; k < n; k++) v[jobs[k].window].pos = jobs[k].target;
+            if (!moved) moved = t; else if (!again) again = t;
+        }
+    }
+};
+
+static void test_effect_direction() {
+    auto rising = [](double m) { return (int16_t)lround(270 + 5 * m); };   // 27.0도에서 분당 0.5도 오름
+
+    // 효과가 없음(30.0도에 그대로): 3분 뒤 판단에서 다시 연다
+    EffectRig flat;
+    flat.run(900000, [](double) { return (int16_t)300; }, [](double) { return (int16_t)300; });
+    CHECK(flat.moved > 0 && flat.again > 0);
+    CHECK(flat.again - flat.moved >= TEMP_EFFECT_CHECK_MS && flat.again - flat.moved < TEMP_EFFECT_CHECK_MS + 61000);
+
+    // 효과가 오는 중: 오르던 기울기가 움직인 뒤 분당 0.05도씩 꺾임 (아직 불감대 위). 5분까지 기다린다
+    EffectRig coming;
+    coming.run(900000, rising, [](double m) { return (int16_t)lround(290 + 5 * m - 0.25 * m * m); });
+    CHECK(coming.moved == 240000);                           // 29.0도에서 처음 엶
+    CHECK(coming.again > 0 && coming.again - coming.moved >= TEMP_EFFECT_WAIT_MS);
+
+    // 나빠지는 중: 움직인 뒤 더 빨리 오름. 3분 뒤 판단에서 다시 연다
+    EffectRig worse;
+    worse.run(900000, rising, [](double m) { return (int16_t)lround(290 + 5 * m + 0.5 * m * m); });
+    CHECK(worse.moved == 240000);
+    CHECK(worse.again - worse.moved >= TEMP_EFFECT_CHECK_MS && worse.again - worse.moved < TEMP_EFFECT_CHECK_MS + 61000);
 }
 
 // ------------------------------------------------------------
@@ -966,6 +1017,7 @@ int main() {
     RUN(test_trend_hold_after_our_move);
     RUN(test_trend_outside_change_waits_period);
     RUN(test_gain_follows_wind);
+    RUN(test_effect_direction);
     RUN(test_dispatcher_boot_and_move);
     RUN(test_dispatcher_estop_and_relay);
     RUN(test_dispatcher_temp_lost);

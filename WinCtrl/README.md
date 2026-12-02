@@ -104,6 +104,7 @@ pio run -e test_pcb -t upload     # 시리얼 115200bps (COM 포트)
 - 해제 후 재고장 시간 `REFAULT_WINDOW_MS`
 - 엔코더 빠르게 돌리기 경계 `ENC_FAST_MS`, `ENC_FASTER_MS`
 - 온도 센서 경계 `TEMP_PRESENT_UA`, `TEMP_OVER_UA`
+- 온도제어 효과 기다리기 `TEMP_EFFECT_WAIT_MS`(5분), 방향 보기 `TEMP_EFFECT_CHECK_MS`(3분), `TEMP_EFFECT_CMP_MS`(2분), `TEMP_EFFECT_TURN`(2분에 분당 0.02도), 기울기 구간 기본 3분 (하우스 모형으로 고른 값, 2026-12-02)
 - 워치독 시간 `WATCHDOG_TIMEOUT_S`, 제품명 `PRODUCT_NAME`
 - 고장과 비상정지 소리 반복 간격 (`io_Sound.cpp`)
 - 피에조와 상태 LED 핀(38, 48)은 보드마다 다르므로 받은 보드로 확인합니다 (`pins.h`)

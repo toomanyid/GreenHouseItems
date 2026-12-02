@@ -26,7 +26,7 @@ void defaultsTemp(TempSettings& t) {
     t.step       = 500;
     t.stepAdd    = 250;
     t.stepMax    = 3000;
-    t.slopeMin   = 5;
+    t.slopeMin   = 3;          // 효과가 3분이면 끝나서 5분에서 줄임 (2026-12-02)
     t.aheadMin   = 3;
     t.t4         = 0;
     t.t20        = 500;

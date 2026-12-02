@@ -541,7 +541,7 @@ void Ui::debugLog(uint32_t now) {
                 Serial.printf("[temp] trend reversed to %s: %s\n", c.temp.trend > 0 ? "RISING" : "FALLING",
                               c.temp.revHeld ? "effect of our move, hold and restart period" : "outside change (sun/cloud), no action yet");
             if (c.temp.gainCount != p.temp.gainCount)
-                Serial.printf("[temp] effect measured: gain %ld (0.0001C/min per cs, n %u)\n", (long)c.temp.gain,
+                Serial.printf("[temp] effect measured: gain %ld (0.0001C/min per s, n %u)\n", (long)c.temp.gain,
                               (unsigned)c.temp.gainCount);
             if (c.temp.respCount != p.temp.respCount)
                 Serial.printf("[temp] response %us (estimate %us, period %us)\n", (unsigned)c.temp.respLastS,

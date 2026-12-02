@@ -12,6 +12,8 @@
 //   - 우리가 움직인 효과로 흐름이 거꾸로 바뀌면 더 움직이지 않고 판단 주기를 처음부터 다시 센다
 //     (효과가 나타나는 중에 더 열지 않게).
 //   - 해, 구름처럼 열원이 바뀌어 생긴 역전은 아직 다루지 않는다 (따로 정한 뒤 넣는다).
+//   - 움직인 뒤에는 효과를 기다린다(최대 5분). 3분이 지나도 기울기가 노린 쪽으로 꺾이고 있지 않으면
+//     기다림을 끊고 다시 판단한다 (2026-12-02, 효과는 3분이면 끝난다).
 // ============================================================
 
 class TempControl {
@@ -53,7 +55,7 @@ public:
     // 반응 시간 추정 (초, 0 = 아직 모름), 마지막 측정, 측정 횟수
     uint16_t responseS() const;
     uint16_t lastResponseS() const { return _respLastS; }
-    // 효과의 세기: 1cs 움직일 때 기울기가 바뀌는 양 (분당 0.0001도, 0 = 아직 모름). 바람이 세면 커진다
+    // 효과의 세기: 1초 움직일 때 기울기가 바뀌는 양 (분당 0.0001도, 0 = 아직 모름). 바람이 세면 커진다
     int32_t  gain() const;
     uint16_t gainCount() const { return _gainCount; }
     bool     settling() const { return _settling; }
@@ -71,6 +73,7 @@ private:
     void    addResponse(uint32_t ms, uint32_t now);
     void    addGain(int32_t g, uint32_t now);
     void    checkEffect(uint32_t now);
+    bool    effectComing() const;
 
     TempSettings _t = {};
     int16_t  _log[TEMP_LOG_SIZE] = {};
@@ -112,6 +115,11 @@ private:
     int32_t  _setPeak = 0;        // 노린 쪽으로 바뀐 기울기의 가장 큰 값
     cs_t     _setSize = 0;        // 움직인 크기
     uint32_t _setMs = 0;
+    // 기록마다의 기울기 (꺾이는 방향 보기, 최근 것이 _slopeHead - 1)
+    static const uint16_t SLOPE_HIST = TEMP_EFFECT_CMP_MS / TEMP_LOG_MS + 1;
+    int16_t  _slopeHist[SLOPE_HIST] = {};
+    uint16_t _slopeHead = 0;
+    uint16_t _slopeN = 0;
     int32_t  _gain[TEMP_GAIN_KEEP] = {};
     uint32_t _gainAt[TEMP_GAIN_KEEP] = {};
     uint8_t  _gainN = 0;

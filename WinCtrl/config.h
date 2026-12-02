@@ -156,7 +156,12 @@ const bool     TEMP_PERIOD_ADAPT     = false;    // 반응 시간으로 주기 �
 const int16_t  TEMP_EFFECT_SLOPE     = 5;        // 움직인 뒤 기울기가 노린 쪽으로 분당 0.05도 이상 바뀌면 효과가 난 것
 const int16_t  TEMP_EFFECT_STABLE    = 2;        // 한 주기 동안 기울기가 이보다 덜 바뀌면 효과가 다 나타난 것
 const uint32_t TEMP_EFFECT_MIN_MS    = 60000;    // 움직이고 적어도 1분은 지나야 효과를 잰다
-const uint32_t TEMP_EFFECT_WAIT_MS   = 600000;   // 10분 안에 효과가 없으면 기다리지 않는다
+const uint32_t TEMP_EFFECT_WAIT_MS   = 300000;   // 5분 안에 효과가 다 나오지 않으면 더 기다리지 않는다 (2026-12-02, 10분에서)
+// 효과가 오는 방향 보기 (2026-12-02, 시험): 한 번 움직인 효과는 3분이면 끝난다(사용자 관찰).
+// 3분 뒤에도 기울기가 노린 쪽으로 꺾이고 있지 않으면 5분을 다 기다리지 않고 다시 판단한다
+const uint32_t TEMP_EFFECT_CHECK_MS  = 180000;   // 움직이고 이만큼 지나면 꺾이는 방향을 본다
+const uint32_t TEMP_EFFECT_CMP_MS    = 120000;   // 지금 기울기를 이만큼 전 기울기와 비교
+const int16_t  TEMP_EFFECT_TURN      = 2;        // 비교 동안 노린 쪽으로 분당 0.02도 이상 꺾였으면 효과가 오는 중
 const uint16_t TEMP_HORIZON_MIN      = 10;       // 이 시간 안에 설정 온도로 돌아오는 흐름을 목표로 한다
 const uint8_t  TEMP_GAIN_KEEP        = 3;        // 최근 측정 몇 개로 효과의 세기를 정하나 (가운데값)
 

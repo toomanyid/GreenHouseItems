@@ -17,7 +17,17 @@ void TempControl::begin(uint32_t now) {
     _trendDir = _candDir = 0;
     _candSince = now;
     _respN = 0;
+    _slopeN = _slopeHead = 0;
     resetStep();
+}
+
+// 움직인 뒤 기울기가 노린 쪽으로 꺾이고 있나 (2분 전 기울기와 비교).
+// 비교할 기록이 모자라면 오는 중으로 본다 (전처럼 기다림)
+bool TempControl::effectComing() const {
+    if (_slopeN < SLOPE_HIST) return true;
+    int16_t ago = _slopeHist[_slopeHead];                 // 가장 오래된 것 = 비교 시간 전
+    int32_t turn = (int32_t)_setDir * (_slope - ago);      // 노린 쪽이면 음수
+    return turn <= -TEMP_EFFECT_TURN;
 }
 
 int32_t TempControl::gain() const {
@@ -169,7 +179,7 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
     _nowMs = now;
     if (!valid) {
         // 센서 값이 끊기면 온도제어를 멈추고 창은 그 자리에 둔다
-        if (_wasValid) { resetStep(); _logCount = 0; _trendDir = _candDir = 0; _candSince = now; }
+        if (_wasValid) { resetStep(); _logCount = 0; _slopeN = _slopeHead = 0; _trendDir = _candDir = 0; _candSince = now; }
         _wasValid = false;
         return 0;
     }
@@ -177,6 +187,7 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
     if (!_wasValid) {
         _logCount = 0;
         _logHead = 0;
+        _slopeN = _slopeHead = 0;
         record(temp);
         _lastLogMs = now;
         _wasValid = true;
@@ -188,7 +199,13 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
 
     _slope = computeSlope();
     _pred = (int16_t)(temp + (int32_t)_slope * _t.aheadMin / 10);
-    if (recorded) { updateTrend(now, paused); checkEffect(now); }
+    if (recorded) {
+        _slopeHist[_slopeHead] = _slope;
+        _slopeHead = (uint16_t)((_slopeHead + 1) % SLOPE_HIST);
+        if (_slopeN < SLOPE_HIST) _slopeN++;
+        updateTrend(now, paused);
+        checkEffect(now);
+    }
 
     if (paused) {
         _wasPaused = true;
@@ -211,8 +228,10 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
     if (dir == 0 || dir != _lastDir) _streak = 0;      // 불감대 안이거나 방향이 바뀌면 처음 크기로
     cs_t size = stepSize();
 
-    // 지난 움직임의 효과를 기다리는 동안에는 같은 쪽으로 더 움직이지 않는다
+    // 지난 움직임의 효과를 기다리는 동안에는 같은 쪽으로 더 움직이지 않는다.
+    // 3분이 지나도 노린 쪽으로 꺾이고 있지 않으면 기다리지 않는다 (2026-12-02)
     bool waitEffect = _settling && dir == _setDir;
+    if (waitEffect && now - _setMs >= TEMP_EFFECT_CHECK_MS && !effectComing()) waitEffect = false;
     // 효과의 세기를 알면: 10분 안에 설정 온도로 돌아오는 기울기를 만들 만큼만 움직인다.
     // 오차가 크면 크게(P), 바람이 세서 효과가 크면 작게 (2026-11-28)
     int32_t g = gain();
