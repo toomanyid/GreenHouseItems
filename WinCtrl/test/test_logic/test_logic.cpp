@@ -350,7 +350,8 @@ struct House {
 // 우리가 연 효과로 오르던 온도가 내려가기 시작하면: 더 열지 않고 주기를 다시 센다
 static void test_trend_hold_after_our_move() {
     House h;
-    h.temp = 286; h.heat = 6;                 // 더워지는 중
+    // 기울기가 분당 0.1도 아래로 완만해야 판단 주기가 설정값(300초) 그대로다 (2026-12-02)
+    h.temp = 286; h.heat = 0.6; h.cool = 0.0003;   // 천천히 더워지는 중, 5초 열면 분당 0.15도 식음
     h.run(301000);                            // 300초에 첫 판단: 연다
     CHECK(h.jobs == 1);
     uint32_t moved = h.lastJobMs;
@@ -374,11 +375,11 @@ static void test_trend_hold_after_our_move() {
 static void test_trend_outside_change_waits_period() {
     House h;
     h.t.periodS = 600; h.tc.setSettings(h.t);
-    h.temp = 284; h.heat = -0.8;              // 불감대 안에서 천천히 내려감 (10분에 0.8도)
+    h.temp = 290; h.heat = -0.8;              // 천천히 내려가 600초 판단 때는 불감대 안 (10분에 0.8도)
     h.run(610000);                            // 600초 판단: 불감대 안이라 움직이지 않음
     CHECK(h.jobs == 0);
     CHECK(h.tc.trend() < 0);
-    h.heat = 12;                              // 해가 남: 빠르게 오름
+    h.heat = 0.8;                             // 해가 남: 오름 (분당 0.08도, 판단 주기가 줄지 않는 기울기)
     uint16_t rev0 = h.tc.reversalCount();
     h.run(589000);
     CHECK(h.tc.reversalCount() == rev0 + 1);
@@ -411,6 +412,7 @@ struct EffectRig {
     TempControl::WinView v[2];
     Job jobs[2];
     uint32_t t = 0, moved = 0, again = 0;
+    int16_t atMove = 0;                    // 처음 움직일 때의 온도
     EffectRig() {
         SettingsRules::defaultsTemp(ts);
         ts.aheadMin = 0; ts.periodS = 60; ts.slopeMin = 3;   // 설정 28.0 ± 0.5
@@ -418,15 +420,15 @@ struct EffectRig {
         tc.begin(0);
         for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 0; v[i].limit = 18000; }
     }
-    // 움직이기 전에는 pre(초), 첫 움직임 뒤에는 post(움직인 뒤 초)로 온도(0.1도)를 준다.
+    // 움직이기 전에는 pre(분), 첫 움직임 뒤에는 움직일 때 온도 + post(움직인 뒤 분)로 온도(0.1도)를 준다.
     // 첫 움직임과 그다음 움직임 시각을 잰다
     template <class F, class G> void run(uint32_t untilMs, F pre, G post) {
         for (; t <= untilMs; t += 1000) {
-            int16_t T = moved ? post((t - moved) / 1000.0 / 60.0) : pre(t / 1000.0 / 60.0);
+            int16_t T = moved ? (int16_t)(atMove + post((t - moved) / 1000.0 / 60.0)) : pre(t / 1000.0 / 60.0);
             uint8_t n = tc.tick(t, true, T, false, v, jobs);
             if (!n) continue;
             for (uint8_t k = 0; k < n; k++) v[jobs[k].window].pos = jobs[k].target;
-            if (!moved) moved = t; else if (!again) again = t;
+            if (!moved) { moved = t; atMove = T; } else if (!again) again = t;
         }
     }
 };
@@ -436,21 +438,43 @@ static void test_effect_direction() {
 
     // 효과가 없음(30.0도에 그대로): 3분 뒤 판단에서 다시 연다
     EffectRig flat;
-    flat.run(900000, [](double) { return (int16_t)300; }, [](double) { return (int16_t)300; });
+    flat.run(900000, [](double) { return (int16_t)300; }, [](double) { return (int16_t)0; });
     CHECK(flat.moved > 0 && flat.again > 0);
     CHECK(flat.again - flat.moved >= TEMP_EFFECT_CHECK_MS && flat.again - flat.moved < TEMP_EFFECT_CHECK_MS + 61000);
 
     // 효과가 오는 중: 오르던 기울기가 움직인 뒤 분당 0.05도씩 꺾임 (아직 불감대 위). 5분까지 기다린다
     EffectRig coming;
-    coming.run(900000, rising, [](double m) { return (int16_t)lround(290 + 5 * m - 0.25 * m * m); });
-    CHECK(coming.moved == 240000);                           // 29.0도에서 처음 엶
+    coming.run(900000, rising, [](double m) { return (int16_t)lround(5 * m - 0.25 * m * m); });
+    CHECK(coming.moved > 0);
     CHECK(coming.again > 0 && coming.again - coming.moved >= TEMP_EFFECT_WAIT_MS);
 
-    // 나빠지는 중: 움직인 뒤 더 빨리 오름. 3분 뒤 판단에서 다시 연다
+    // 나빠지는 중: 움직인 뒤 더 빨리 오름. 기울기가 급하니(분당 0.5도 넘음) 2분 뒤, 30초 주기 판단에서 다시 연다
     EffectRig worse;
-    worse.run(900000, rising, [](double m) { return (int16_t)lround(290 + 5 * m + 0.5 * m * m); });
-    CHECK(worse.moved == 240000);
-    CHECK(worse.again - worse.moved >= TEMP_EFFECT_CHECK_MS && worse.again - worse.moved < TEMP_EFFECT_CHECK_MS + 61000);
+    worse.run(900000, rising, [](double m) { return (int16_t)lround(5 * m + 0.5 * m * m); });
+    CHECK(worse.moved > 0);
+    CHECK(worse.again - worse.moved >= TEMP_FAST_CHECK_MS && worse.again - worse.moved < TEMP_FAST_CHECK_MS + 31000);
+}
+
+// 기울기가 급할수록 판단 주기가 직선으로 줄어든다: 분당 0.1도까지 60초, 0.3도부터 30초 (2026-12-02)
+static void test_decision_by_slope() {
+    const int rates[] = {0, 5, 20, 40};                     // 분당 0.01도 단위
+    for (int rate : rates) {
+        TempSettings ts;
+        SettingsRules::defaultsTemp(ts);
+        ts.periodS = 60; ts.slopeMin = 3; ts.setT = 200; ts.deadband = 500;   // 불감대가 넓어 움직이지 않음
+        TempControl tc;
+        tc.setSettings(ts);
+        tc.begin(0);
+        TempControl::WinView v[2] = {};
+        Job jobs[2];
+        for (uint32_t t = 0; t <= 300000; t += 1000)
+            tc.tick(t, true, (int16_t)lround(200 + rate * (t / 60000.0) / 10.0), false, v, jobs);
+        uint32_t d = tc.decisionMs();
+        if (rate <= 5) CHECK(d == 60000);
+        else if (rate >= 40) CHECK(d == 30000);
+        else CHECK(d >= 43000 && d <= 47000);                 // 0.2도: 가운데 45초
+    }
+    CHECK(TempControl().effectCheckMs() == TEMP_EFFECT_CHECK_MS);   // 기울기 0이면 3분
 }
 
 // ------------------------------------------------------------
@@ -1018,6 +1042,7 @@ int main() {
     RUN(test_trend_outside_change_waits_period);
     RUN(test_gain_follows_wind);
     RUN(test_effect_direction);
+    RUN(test_decision_by_slope);
     RUN(test_dispatcher_boot_and_move);
     RUN(test_dispatcher_estop_and_relay);
     RUN(test_dispatcher_temp_lost);

@@ -214,7 +214,7 @@ void Dispatcher::fillStatus(Status& st) const {
     st.temp.nextS = _temp.nextDecisionS();
     st.temp.paused = _menu || _manual;
     st.temp.manual = _manual;
-    st.temp.periodS = (uint16_t)(_temp.periodMs() / 1000);
+    st.temp.periodS = (uint16_t)(_temp.decisionMs() / 1000);
     st.temp.respS = _temp.responseS();
     st.temp.respLastS = _temp.lastResponseS();
     st.temp.respCount = _temp.responseCount();

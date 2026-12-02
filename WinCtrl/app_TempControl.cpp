@@ -78,6 +78,19 @@ uint32_t TempControl::periodMs() const {
     return p;
 }
 
+// 기울기 크기가 TEMP_FAST_SLOPE_LO 이하면 slowMs, HI 이상이면 fastMs, 그 사이는 직선
+uint32_t TempControl::bySlope(uint32_t slowMs, uint32_t fastMs) const {
+    if (fastMs >= slowMs) return slowMs;
+    int32_t a = _slope < 0 ? -(int32_t)_slope : _slope;
+    if (a <= TEMP_FAST_SLOPE_LO) return slowMs;
+    if (a >= TEMP_FAST_SLOPE_HI) return fastMs;
+    return slowMs - (uint32_t)((uint64_t)(slowMs - fastMs) * (uint32_t)(a - TEMP_FAST_SLOPE_LO)
+                               / (uint32_t)(TEMP_FAST_SLOPE_HI - TEMP_FAST_SLOPE_LO));
+}
+
+uint32_t TempControl::decisionMs() const { return bySlope(periodMs(), TEMP_FAST_PERIOD_MS); }
+uint32_t TempControl::effectCheckMs() const { return bySlope(TEMP_EFFECT_CHECK_MS, TEMP_FAST_CHECK_MS); }
+
 // 2시간 안의 측정이 둘 이상일 때만 쓴다. 셋이면 가운데, 둘이면 긴 쪽 (짧게 잘못 줄이지 않게)
 uint16_t TempControl::responseS() const {
     uint32_t v[TEMP_RESP_KEEP];
@@ -217,7 +230,7 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
         _lastDecisionMs = now;
         if (!_decideNow) return 0;
     }
-    if (!_decideNow && now - _lastDecisionMs < periodMs()) return 0;
+    if (!_decideNow && now - _lastDecisionMs < decisionMs()) return 0;
     _decideNow = false;
     _lastDecisionMs = now;
 
@@ -229,9 +242,9 @@ uint8_t TempControl::tick(uint32_t now, bool valid, int16_t temp, bool paused,
     cs_t size = stepSize();
 
     // 지난 움직임의 효과를 기다리는 동안에는 같은 쪽으로 더 움직이지 않는다.
-    // 3분이 지나도 노린 쪽으로 꺾이고 있지 않으면 기다리지 않는다 (2026-12-02)
+    // 3분(기울기가 급하면 2분 쪽으로)이 지나도 노린 쪽으로 꺾이고 있지 않으면 기다리지 않는다 (2026-12-02)
     bool waitEffect = _settling && dir == _setDir;
-    if (waitEffect && now - _setMs >= TEMP_EFFECT_CHECK_MS && !effectComing()) waitEffect = false;
+    if (waitEffect && now - _setMs >= effectCheckMs() && !effectComing()) waitEffect = false;
     // 효과의 세기를 알면: 10분 안에 설정 온도로 돌아오는 기울기를 만들 만큼만 움직인다.
     // 오차가 크면 크게(P), 바람이 세서 효과가 크면 작게 (2026-11-28)
     int32_t g = gain();

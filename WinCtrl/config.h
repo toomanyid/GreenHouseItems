@@ -162,6 +162,12 @@ const uint32_t TEMP_EFFECT_WAIT_MS   = 300000;   // 5분 안에 효과가 다 �
 const uint32_t TEMP_EFFECT_CHECK_MS  = 180000;   // 움직이고 이만큼 지나면 꺾이는 방향을 본다
 const uint32_t TEMP_EFFECT_CMP_MS    = 120000;   // 지금 기울기를 이만큼 전 기울기와 비교
 const int16_t  TEMP_EFFECT_TURN      = 2;        // 비교 동안 노린 쪽으로 분당 0.02도 이상 꺾였으면 효과가 오는 중
+// 기울기가 급하면 빨리 판단한다 (2026-12-02, 시험): 기울기 크기가 LO에서 HI로 갈수록
+// 판단 주기는 설정값에서 FAST_PERIOD로, 방향 보기 시작은 CHECK에서 FAST_CHECK로 직선으로 줄인다
+const int16_t  TEMP_FAST_SLOPE_LO    = 10;       // 분당 0.1도까지는 그대로
+const int16_t  TEMP_FAST_SLOPE_HI    = 30;       // 분당 0.3도부터 가장 빠르게
+const uint32_t TEMP_FAST_PERIOD_MS   = 30000;    // 가장 짧은 판단 주기 (설정값이 더 짧으면 설정값)
+const uint32_t TEMP_FAST_CHECK_MS    = 120000;   // 가장 이른 방향 보기 시작
 const uint16_t TEMP_HORIZON_MIN      = 10;       // 이 시간 안에 설정 온도로 돌아오는 흐름을 목표로 한다
 const uint8_t  TEMP_GAIN_KEEP        = 3;        // 최근 측정 몇 개로 효과의 세기를 정하나 (가운데값)
 

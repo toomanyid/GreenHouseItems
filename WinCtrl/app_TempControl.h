@@ -14,6 +14,7 @@
 //   - 해, 구름처럼 열원이 바뀌어 생긴 역전은 아직 다루지 않는다 (따로 정한 뒤 넣는다).
 //   - 움직인 뒤에는 효과를 기다린다(최대 5분). 3분이 지나도 기울기가 노린 쪽으로 꺾이고 있지 않으면
 //     기다림을 끊고 다시 판단한다 (2026-12-02, 효과는 3분이면 끝난다).
+//   - 기울기가 급할수록(분당 0.1~0.3도 사이 직선) 판단 주기와 방향 보기 시작을 줄인다 (2026-12-02).
 // ============================================================
 
 class TempControl {
@@ -47,11 +48,15 @@ public:
     int16_t  slope() const     { return _slope; }
     // 다음 판단까지 남은 초 (마지막 tick 시각 기준, 화면 표시용)
     uint16_t nextDecisionS() const {
-        uint32_t p = periodMs(), e = _nowMs - _lastDecisionMs;
+        uint32_t p = decisionMs(), e = _nowMs - _lastDecisionMs;
         return e >= p ? 0 : (uint16_t)((p - e + 999) / 1000);
     }
     // 지금 쓰는 판단 주기: 반응 시간이 있으면 × 1.2 (최소 30초, 설정값보다 길지 않음)
     uint32_t periodMs() const;
+    // 실제로 쓰는 판단 주기: 기울기가 급하면 periodMs()에서 TEMP_FAST_PERIOD_MS 쪽으로 줄어든다 (2026-12-02)
+    uint32_t decisionMs() const;
+    // 움직인 뒤 효과가 오는 방향을 보기 시작하는 시간 (기울기가 급하면 3분에서 2분 쪽으로)
+    uint32_t effectCheckMs() const;
     // 반응 시간 추정 (초, 0 = 아직 모름), 마지막 측정, 측정 횟수
     uint16_t responseS() const;
     uint16_t lastResponseS() const { return _respLastS; }
@@ -74,6 +79,7 @@ private:
     void    addGain(int32_t g, uint32_t now);
     void    checkEffect(uint32_t now);
     bool    effectComing() const;
+    uint32_t bySlope(uint32_t slowMs, uint32_t fastMs) const;
 
     TempSettings _t = {};
     int16_t  _log[TEMP_LOG_SIZE] = {};
