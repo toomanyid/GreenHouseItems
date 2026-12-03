@@ -20,12 +20,19 @@ namespace Store {
     uint8_t  loadUiItem(uint8_t dflt);
     bool     saveUiItem(uint8_t item);
 
-    // 10분 요약 (개발 시험용, 2026-11-28): 빈 플래시 영역(spiffs, 약 3.3MB)에 LittleFS 파일로 2년분.
-    // 가득 차면 가장 오래된 것부터 덮어쓴다. 처음 쓸 때 영역을 포맷한다 (몇 초 걸림)
-    const uint32_t STATS_CAP = 105120;             // 144건 × 730일
-    bool     statsBegin();
-    bool     statsAppend(const StatSummary& s);
-    uint32_t statsCount();
-    // 가장 최근 n건을 오래된 것부터 fn으로 넘긴다
-    void     statsEach(uint32_t n, void (*fn)(const StatSummary&, void*), void* ctx);
+    // 30초 원본 (2026-12-03): 빈 플래시 영역(spiffs, 약 3.3MB)에 LittleFS 파일로 30일분. 플래시에만 둔다.
+    // 플래시 수명을 위해 메모리에 20건(10분)을 모았다가 한 번에 쓴다. 전원이 꺼지면 아직 안 쓴 것(최대 10분)은 잃는다.
+    // 6시간마다 새 파일에 이어 쓰기만 하고, 120개(30일)를 넘으면 가장 오래된 파일을 지운다.
+    // (LittleFS는 파일 중간을 고치면 그 뒤를 다시 쓰므로 한 파일 고리는 쓰지 않는다)
+    // 처음 쓸 때 영역을 포맷한다 (몇 초 걸림). 옛 10분 요약 파일은 지운다
+    const uint32_t RAW_CHUNK = 720;                // 한 파일 = 30초 × 6시간
+    const uint32_t RAW_CHUNKS = 120;               // 30일
+    const uint32_t RAW_CAP = RAW_CHUNK * RAW_CHUNKS;
+    const uint8_t  RAW_BATCH = 20;                 // 이만큼 모이면 쓴다 (10분)
+    bool     rawBegin();
+    void     rawAppend(const StatRaw& r);          // 모아 두었다가 RAW_BATCH마다 쓴다
+    bool     rawFlush();                           // 모아 둔 것을 지금 쓴다
+    uint32_t rawCount();                           // 플래시 + 아직 안 쓴 것
+    // 가장 최근 n건을 오래된 것부터 fn으로 넘긴다 (아직 안 쓴 것까지)
+    void     rawEach(uint32_t n, void (*fn)(const StatRaw&, void*), void* ctx);
 }

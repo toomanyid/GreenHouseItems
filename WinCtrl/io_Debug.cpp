@@ -18,7 +18,7 @@ static const char* levelName(uint8_t l) {
 static void help() {
     Serial.printf("[dbg] level %u (%s). commands: d1 basic, d2 action, d3 detail, d? help\n",
                   (unsigned)s_level, levelName(s_level));
-    Serial.println("[dbg] time | time YYYY-MM-DD HH:MM[:SS] | stats [n, default 144 = 1 day] | raw [hours, default 1]");
+    Serial.println("[dbg] time | time YYYY-MM-DD HH:MM[:SS] | raw [hours, default 1]");
 }
 
 bool command(const char* line) {
@@ -37,7 +37,7 @@ bool command(const char* line) {
         Serial.printf("[dbg] level %u (%s)\n", (unsigned)s_level, levelName(s_level));
         return true;
     }
-    Serial.printf("[dbg] unknown command '%s'. d1 d2 d3 d? time stats raw\n", c);
+    Serial.printf("[dbg] unknown command '%s'. d1 d2 d3 d? time raw\n", c);
     return false;
 }
 

@@ -882,7 +882,7 @@ static void test_clock() {
     CHECK(Clock::toSeconds({ 2000, 1, 1, 0, 0, 0 }) == 0);
 }
 
-// 제어 성적: 최근 10분, 10분 요약, 30초 원본 (2026-11-28)
+// 제어 성적: 최근 10분 (2026-11-28). 10분 요약과 PSRAM 원본은 뺐다 (2026-12-03)
 static void test_stats() {
     Stats st;
     StatSample x = {};
@@ -900,35 +900,15 @@ static void test_stats() {
     for (int i = 0; i < 100; i++) st.second(x);
     r = st.rolling();
     CHECK(r.n == 500 && r.maxOver == 3);
-    StatSummary sum;
-    st.finish(12345, true, sum);
-    CHECK(sum.time == 12345 && sum.setT == 280 && sum.avgT == 276);    // (283×300 + 270×300) / 600 = 276.5 → 276
-    CHECK(sum.inBand == 50 && sum.rmsC == 73 && sum.maxOver == 3 && sum.maxUnder == -10);
-    CHECK(sum.moves == 1 && sum.motorS == 10 && sum.pos1 == 120 && sum.pos2 == 0xFFFF);
-    CHECK(sum.gain10 == 64 && sum.activePct == 85 && sum.flags == 2);
-    st.finish(12945, false, sum);                          // 빈 구간
-    CHECK(sum.activePct == 0 && sum.rmsC == 0 && sum.moves == 0 && sum.flags == 0);
     // 창이 끝에 있어 갈 수 없는 동안은 세지 않는다 (추운데 모두 CLOSE)
+    Stats sat;
     x.active = true; x.temp = 250; x.saturated = true;
-    for (int i = 0; i < 100; i++) st.second(x);
+    for (int i = 0; i < 100; i++) sat.second(x);
     x.temp = 281; x.saturated = false;
-    for (int i = 0; i < 100; i++) st.second(x);
-    st.finish(13545, true, sum);
-    CHECK(sum.activePct == 50 && sum.inBand == 100 && sum.rmsC == 10 && sum.maxUnder == 1);
-    CHECK(sum.flags == (2 | 4));
+    for (int i = 0; i < 100; i++) sat.second(x);
+    r = sat.rolling();
+    CHECK(r.n == 100 && r.inBand == 100 && r.rmsC == 10 && r.maxUnder == 1);
     CHECK(StatMath::isqrt(0) == 0 && StatMath::isqrt(99) == 9 && StatMath::isqrt(100) == 10);
-
-    // 30초 원본 고리: 가득 차면 가장 오래된 것부터 덮어쓴다
-    StatRaw buf[4];
-    RawLog lg;
-    lg.begin(buf, 4);
-    for (uint32_t i = 0; i < 6; i++) { StatRaw a = {}; a.time = i; lg.add(a); }
-    CHECK(lg.count() == 4 && lg.at(0).time == 2 && lg.at(3).time == 5);
-    RawLog none;
-    none.begin(nullptr, 100);                             // PSRAM이 없으면 아무것도 담지 않는다
-    StatRaw a = {};
-    none.add(a);
-    CHECK(none.count() == 0 && none.capacity() == 0);
 
     // 2004 아래 두 줄
     char l0[21], l1[21];

@@ -58,6 +58,17 @@ public:
         bool  oneWin, fallback, emergency, night;
     };
 
+    // 정수로 바꾼 지금 값 (30초 원본 기록용). float를 이 파일 밖으로 내보내지 않는다
+    struct Snap {
+        int16_t  alpha;      // × 1000
+        uint16_t b, sigmaB;  // × 1000
+        int16_t  beta;       // × 100
+        int16_t  d;          // × 10000
+        int16_t  q;          // × 1000
+        uint16_t uCmd;       // 0.1%
+        uint8_t  flags;      // 비트 0 돌아감, 1 단순 규칙, 2 한 창, 3 밤, 4 긴급 닫기
+    };
+
     void begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma);
     void setSetpoint(int16_t setT10) { _set = setT10 / 10.0f; }
     void setGamma(float g) { _est.setGamma(g); }
@@ -69,6 +80,7 @@ public:
     const Log& last() const { return _log; }
     bool  newLog() { bool n = _logged; _logged = false; return n; }
     float uNow() const { return _uNow; }
+    Snap  snap() const;
     float Q() const { return _log.Q; }
     float deficitToday() const { return _deficit; }     // 그날 열 부족량 누적 (℃/분 × 분)
 

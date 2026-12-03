@@ -120,7 +120,25 @@ static void test_no_clock_fallback() {
     CHECK(g.r.last().fallback);
 }
 
+// 30초 원본에 남기는 정수 값과 월별 평년값
+static void test_snap_and_climate() {
+    float b0, g0;
+    TempClimate::normal(1, b0, g0);
+    CHECK(b0 < 0 && g0 > 3);
+    TempClimate::normal(13, b0, g0);                           // 잘못된 달은 4월
+    CHECK(b0 > 12 && b0 < 13);
+    Rig g(25);
+    CHECK((g.r.snap().flags & 1) == 0);                        // 아직 돌지 않음
+    g.run(at(2026, 4, 20, 23, 0), 120, 20);
+    TempRegulator::Snap m = g.r.snap();
+    CHECK(m.flags & 1);
+    CHECK(m.flags & 8);                                        // 밤
+    CHECK(m.b == 900 && m.alpha == 0);                         // 밤에는 α = 0, b는 처음 값 그대로
+    CHECK(m.uCmd == 0);
+}
+
 int main() {
+    RUN(test_snap_and_climate);
     RUN(test_sun);
     RUN(test_estimator_finds_b);
     RUN(test_night_closes);

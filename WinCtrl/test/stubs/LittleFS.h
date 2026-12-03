@@ -14,6 +14,7 @@ struct LittleFSFS {
     bool   begin(bool = false) { return true; }
     File   open(const char*, const char* = "r") { return File(); }
     bool   exists(const char*) { return false; }
+    bool   remove(const char*) { return true; }
     size_t totalBytes() { return 0; }
     size_t usedBytes() { return 0; }
 };

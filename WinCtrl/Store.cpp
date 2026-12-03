@@ -4,6 +4,7 @@
 #include "Store.h"
 #include "Settings.h"
 #include <string.h>
+#include <stdio.h>
 
 static Preferences s_prefs;
 static const char* NS = "winctrl";
@@ -74,60 +75,105 @@ uint16_t bumpBootCount() {
     return n;
 }
 
-// ---------------- 10분 요약 ----------------
+// ---------------- 30초 원본 ----------------
 static bool     s_fsOk = false;
-static uint32_t s_head = 0, s_count = 0;
-static const char* ST_BIN = "/st.bin";
-static const char* ST_IDX = "/st.idx";
+static uint32_t s_first = 0, s_last = 0;          // 남아 있는 파일 번호 (s_first ~ s_last)
+static uint32_t s_lastN = 0;                       // 마지막 파일의 건수
+static StatRaw  s_pend[RAW_BATCH];
+static uint8_t  s_pendN = 0;
+static const char* RAW_IDX = "/raw.idx";
 
-bool statsBegin() {
-    s_fsOk = LittleFS.begin(true);          // 처음이면 포맷
-    if (!s_fsOk) { Serial.println("[stat] flash FS mount FAILED: summaries not saved"); return false; }
-    s_head = s_count = 0;
-    File f = LittleFS.open(ST_IDX, "r");
-    if (f) {
-        uint32_t v[2];
-        if (f.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] < STATS_CAP && v[1] <= STATS_CAP) { s_head = v[0]; s_count = v[1]; }
-        f.close();
-    }
-    Serial.printf("[stat] flash summaries %lu (cap %lu, 10 min each), FS used %lu/%lu bytes\n",
-                  (unsigned long)s_count, (unsigned long)STATS_CAP,
-                  (unsigned long)LittleFS.usedBytes(), (unsigned long)LittleFS.totalBytes());
-    return true;
-}
+static void chunkName(uint32_t k, char* out) { snprintf(out, 16, "/r%lu.bin", (unsigned long)k); }
 
-bool statsAppend(const StatSummary& s) {
-    if (!s_fsOk) return false;
-    File f = LittleFS.exists(ST_BIN) ? LittleFS.open(ST_BIN, "r+") : LittleFS.open(ST_BIN, "w");
-    if (!f) return false;
-    bool ok = f.seek(s_head * sizeof(StatSummary)) && f.write((const uint8_t*)&s, sizeof(s)) == sizeof(s);
-    f.close();
-    if (!ok) return false;
-    s_head = (s_head + 1) % STATS_CAP;
-    if (s_count < STATS_CAP) s_count++;
-    File x = LittleFS.open(ST_IDX, "w");
+static bool saveIdx() {
+    File x = LittleFS.open(RAW_IDX, "w");
     if (!x) return false;
-    uint32_t v[2] = { s_head, s_count };
-    ok = x.write((const uint8_t*)v, sizeof(v)) == sizeof(v);
+    uint32_t v[2] = { s_first, s_last };
+    bool ok = x.write((const uint8_t*)v, sizeof(v)) == sizeof(v);
     x.close();
     return ok;
 }
 
-uint32_t statsCount() { return s_count; }
-
-void statsEach(uint32_t n, void (*fn)(const StatSummary&, void*), void* ctx) {
-    if (!s_fsOk || s_count == 0) return;
-    if (n > s_count) n = s_count;
-    File f = LittleFS.open(ST_BIN, "r");
-    if (!f) return;
-    uint32_t start = (s_head + STATS_CAP - n) % STATS_CAP;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (start + i) % STATS_CAP;
-        StatSummary s;
-        if (!f.seek(idx * sizeof(StatSummary)) || f.read((uint8_t*)&s, sizeof(s)) != sizeof(s)) break;
-        fn(s, ctx);
+bool rawBegin() {
+    s_fsOk = LittleFS.begin(true);          // 처음이면 포맷
+    if (!s_fsOk) { Serial.println("[raw] flash FS mount FAILED: records not saved"); return false; }
+    // 옛 기록 (10분 요약 2026-11-28 ~ 12-03)
+    if (LittleFS.exists("/st.bin")) LittleFS.remove("/st.bin");
+    if (LittleFS.exists("/st.idx")) LittleFS.remove("/st.idx");
+    s_first = s_last = 0; s_lastN = 0;
+    File f = LittleFS.open(RAW_IDX, "r");
+    if (f) {
+        uint32_t v[2];
+        if (f.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] <= v[1] && v[1] - v[0] < RAW_CHUNKS) { s_first = v[0]; s_last = v[1]; }
+        f.close();
     }
-    f.close();
+    char nm[16];
+    chunkName(s_last, nm);
+    File c = LittleFS.open(nm, "r");
+    if (c) { s_lastN = (uint32_t)(c.size() / sizeof(StatRaw)); c.close(); }
+    Serial.printf("[raw] flash records %lu (cap %lu = %lu days, 30 s each), FS used %lu/%lu bytes\n",
+                  (unsigned long)rawCount(), (unsigned long)RAW_CAP, (unsigned long)(RAW_CAP / 2880),
+                  (unsigned long)LittleFS.usedBytes(), (unsigned long)LittleFS.totalBytes());
+    return true;
+}
+
+void rawAppend(const StatRaw& r) {
+    s_pend[s_pendN++] = r;
+    if (s_pendN >= RAW_BATCH && !rawFlush()) s_pendN = 0;   // 못 쓰면 버리고 다시 모은다
+}
+
+bool rawFlush() {
+    if (s_pendN == 0) return true;
+    if (!s_fsOk) { s_pendN = 0; return false; }
+    uint8_t i = 0;
+    bool ok = true;
+    while (i < s_pendN && ok) {
+        if (s_lastN >= RAW_CHUNK) {                       // 새 파일, 넘치면 가장 오래된 파일을 지운다
+            s_last++; s_lastN = 0;
+            if (s_last - s_first >= RAW_CHUNKS) {
+                char old[16];
+                chunkName(s_first, old);
+                LittleFS.remove(old);
+                s_first++;
+            }
+            ok = saveIdx();
+        }
+        char nm[16];
+        chunkName(s_last, nm);
+        File f = LittleFS.open(nm, "a");
+        if (!f) return false;
+        uint32_t room = RAW_CHUNK - s_lastN, k = s_pendN - i;
+        if (k > room) k = room;
+        size_t bytes = k * sizeof(StatRaw);
+        ok = ok && f.write((const uint8_t*)&s_pend[i], bytes) == bytes;
+        f.close();
+        if (ok) { s_lastN += k; i = (uint8_t)(i + k); }
+    }
+    if (!ok) return false;
+    s_pendN = 0;
+    return true;
+}
+
+uint32_t rawCount() { return (s_last - s_first) * RAW_CHUNK + s_lastN + s_pendN; }
+
+void rawEach(uint32_t n, void (*fn)(const StatRaw&, void*), void* ctx) {
+    if (n > rawCount()) n = rawCount();
+    uint32_t fromFlash = n > s_pendN ? n - s_pendN : 0;
+    if (fromFlash && s_fsOk) {
+        uint32_t skip = (s_last - s_first) * RAW_CHUNK + s_lastN - fromFlash;   // 앞에서 건너뛸 건수
+        for (uint32_t k = s_first + skip / RAW_CHUNK; k <= s_last; k++) {
+            char nm[16];
+            chunkName(k, nm);
+            File f = LittleFS.open(nm, "r");
+            if (!f) continue;
+            uint32_t from = k == s_first + skip / RAW_CHUNK ? skip % RAW_CHUNK : 0;
+            StatRaw r;
+            if (from == 0 || f.seek(from * sizeof(StatRaw)))
+                while (f.read((uint8_t*)&r, sizeof(r)) == sizeof(r)) fn(r, ctx);
+            f.close();
+        }
+    }
+    for (uint8_t i = (uint8_t)(n < s_pendN ? s_pendN - n : 0); i < s_pendN; i++) fn(s_pend[i], ctx);
 }
 
 }  // namespace Store

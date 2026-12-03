@@ -13,6 +13,8 @@ if [ -f test/test_logic/test_logic.cpp ]; then
 fi
 $CXX $FLAGS test/test_tempmodel/test_tempmodel.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp -o "$OUT/test_tempmodel"
 "$OUT/test_tempmodel"
+$CXX $FLAGS -Itest/test_store -Itest/stubs test/test_store/test_store.cpp Store.cpp Settings.cpp ErrorLog.cpp io_Stats.cpp -o "$OUT/test_store"
+"$OUT/test_store"
 $CXX $FLAGS -Itest/stubs test/test_debug/test_debug.cpp io_Debug.cpp -o "$OUT/test_debug"
 "$OUT/test_debug"
 rm -rf "$OUT"

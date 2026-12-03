@@ -15,6 +15,7 @@
 #include "pins.h"
 #include "io_Debug.h"
 #include "io_Stats.h"
+#include "app_TempRegulator.h"
 #include "dev_Rtc.h"
 #include "Clock.h"
 
@@ -177,9 +178,13 @@ private:
     uint32_t _clockBase = 0, _clockMs = 0, _clockSyncMs = 0;
     mutable DateTime _clkEdit = {};   // 메뉴에서 고치는 중인 시각
     Stats    _stats;
-    RawLog   _raw;
     uint32_t _secMs = 0;
-    uint32_t _slotKey = 0xFFFFFFFF, _rawKey = 0xFFFFFFFF;
+    uint32_t _rawKey = 0xFFFFFFFF;
+    // 새 온도제어(하우스 모형)를 그림자로 돌린다: 실제 온도와 창 위치로 계산만 하고 창은 움직이지 않는다.
+    // 값은 30초 원본에 남긴다 (2026-12-03). 펌웨어의 온도제어는 아직 app_TempControl
+    TempRegulator _shadow;
+    uint8_t  _shadowMonth = 0;
+    void shadowTick(uint32_t now, uint32_t clockS);
     bool     _prevMoving = false;
     Status   _dbgPrev = {};
     bool     _dbgHave = false;
@@ -341,17 +346,14 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     _enc.begin(PIN_ENC_A, PIN_ENC_B, PIN_ENC_SW);
     _lcd.begin(PIN_LCD_SDA, PIN_LCD_SCL);
     logLcd("begin");
-    // RTC (LCD와 같은 I2C), 10분 요약(플래시), 30초 원본(PSRAM 60일)
+    // RTC (LCD와 같은 I2C), 30초 원본(플래시 30일)
     _rtc.begin();
     syncClock(millis());
-    Store::statsBegin();
+    Store::rawBegin();
     {
-        const uint32_t cap = 60UL * 2880;
-        StatRaw* buf = (StatRaw*)ps_malloc(cap * sizeof(StatRaw));
-        _raw.begin(buf, cap);
-        Serial.printf("[stat] raw 30s log in PSRAM: %s (%lu records = %lu days), PSRAM %lu bytes free\n",
-                      buf ? "OK" : "FAILED", (unsigned long)(buf ? cap : 0), (unsigned long)(buf ? cap / 2880 : 0),
-                      (unsigned long)ESP.getFreePsram());
+        float beta, gamma;
+        TempClimate::normal(4, beta, gamma);       // 시계를 읽으면 그 달 값으로 다시 시작
+        _shadow.begin(TmParams(), TrParams(), beta, gamma);
     }
     _startMs = millis();
     _lastInputMs = _startMs;
@@ -644,7 +646,34 @@ void Ui::saveClockField(uint32_t now) {
     }
 }
 
-// 1초마다: 성적 한 칸, 10분마다 요약(플래시), 30초마다 원본(PSRAM), 2004 아래 두 줄
+// 새 온도제어 그림자 (1초마다). 창 정보는 제어 태스크의 온도제어와 같은 조건으로 만든다
+void Ui::shadowTick(uint32_t now, uint32_t clockS) {
+    if (clockS) {
+        uint8_t m = Clock::fromSeconds(clockS).month;
+        if (m != _shadowMonth) {
+            float beta, gamma;
+            TempClimate::normal(m, beta, gamma);
+            if (_shadowMonth == 0) _shadow.begin(TmParams(), TrParams(), beta, gamma);
+            else _shadow.setGamma(gamma);
+            _shadowMonth = m;
+        }
+    }
+    TempRegulator::WinView v[2];
+    for (uint8_t i = 0; i < 2; i++) {
+        const WindowStatus& w = _st.win[i];
+        v[i].eligible = _s.win[i].link && w.configured && w.state != WinState::FAULT
+                     && w.state != WinState::ESTOP && w.state != WinState::CALIBRATING;
+        v[i].posState = w.posState;
+        v[i].pos = w.pos;
+        v[i].home = w.home;
+        v[i].limit = w.limit;
+    }
+    _shadow.setSetpoint(_s.temp.setT);
+    Job jobs[2];
+    _shadow.tick(now, clockS, _st.temp.found && _st.temp.valid, _st.temp.temp, _st.temp.paused, v, jobs);   // 잡은 버린다
+}
+
+// 1초마다: 성적 한 칸, 새 온도제어 그림자, 30초마다 원본(플래시, 10분마다 모아서), 2004 아래 두 줄
 void Ui::statsTick(uint32_t now) {
     if (_secMs == 0) { _secMs = now; return; }
     if (now - _secMs < 1000) return;
@@ -685,22 +714,11 @@ void Ui::statsTick(uint32_t now) {
     bool rtc;
     uint32_t stamp = stampNow(now, rtc);
     uint32_t sec = stamp & ~STAT_TIME_UPTIME;
-    uint32_t slot = sec / 600;                // 10분 칸 (RTC가 있으면 시계의 0, 10, 20분...)
-    if (_slotKey == 0xFFFFFFFF) _slotKey = slot;
-    else if (slot != _slotKey) {
-        _slotKey = slot;
-        StatSummary sum;
-        _stats.finish(stamp, rtc, sum);
-        bool ok = Store::statsAppend(sum);
-        if (Dbg::on(Dbg::ACTION))
-            Serial.printf("[stat] 10min saved%s: rms %u.%02uC in-band %u%% over %+d under %+d moves %u motor %us active %u%%\n",
-                          ok ? "" : " FAILED", sum.rmsC / 100, sum.rmsC % 100, sum.inBand, sum.maxOver, sum.maxUnder,
-                          sum.moves, sum.motorS, sum.activePct);
-    }
+    shadowTick(now, rtc ? sec : 0);
     uint32_t r30 = sec / 30;
     if (r30 != _rawKey) {
         _rawKey = r30;
-        StatRaw r;
+        StatRaw r = {};
         r.time = stamp;
         r.temp = _st.temp.valid ? _st.temp.temp : (int16_t)-32768;
         r.setT = _s.temp.setT;
@@ -708,7 +726,13 @@ void Ui::statsTick(uint32_t now) {
         r.pos2 = smp.pos2;
         r.slope = _st.temp.slope;
         r.gain10 = (uint16_t)(_st.temp.gain / 10 > 65535 ? 65535 : _st.temp.gain / 10);
-        _raw.add(r);
+        TempRegulator::Snap m = _shadow.snap();
+        r.alpha = m.alpha; r.b = m.b; r.sigmaB = m.sigmaB; r.beta = m.beta; r.d = m.d; r.q = m.q; r.uCmd = m.uCmd;
+        r.flags = (uint8_t)(m.flags | (rtc ? 32 : 0));
+        uint32_t before = Store::rawCount();
+        Store::rawAppend(r);
+        if (Dbg::on(Dbg::ACTION) && Store::rawCount() <= before)
+            Serial.println("[raw] flash write FAILED: 10 min of records dropped");
     }
 #ifdef WINCTRL_DEVINFO
     // 2004 아래 두 줄: 시:분과 최근 10분 성적 (개발 시험 빌드만)
@@ -725,14 +749,14 @@ void Ui::statsTick(uint32_t now) {
 
 struct DumpCtx { const Ui* ui; uint32_t n; };
 
-// 정수를 소수로 찍는다 (float를 쓰지 않는다): div 10 → "−1.2", div 100 → "0.05"
+// 정수를 소수로 찍는다 (float를 쓰지 않는다): div 10 → "-1.2", div 1000 → "0.005"
 static void printFixed(int32_t v, int32_t div) {
     int32_t a = v < 0 ? -v : v;
-    if (div == 100) Serial.printf("%s%ld.%02ld", v < 0 ? "-" : "", (long)(a / 100), (long)(a % 100));
-    else Serial.printf("%s%ld.%ld", v < 0 ? "-" : "", (long)(a / 10), (long)(a % 10));
+    int digits = div >= 10000 ? 4 : div >= 1000 ? 3 : div >= 100 ? 2 : 1;
+    Serial.printf("%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), digits, (long)(a % div));
 }
 
-// 시리얼 명령: time, stats, raw. 맡았으면 true
+// 시리얼 명령: time, raw. 맡았으면 true
 bool Ui::serialCommand(const char* line) {
     while (*line == ' ') line++;
     char w[8] = {};
@@ -757,38 +781,17 @@ bool Ui::serialCommand(const char* line) {
         else Serial.printf("[clock] not set (RTC %s)\n", _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
         return true;
     }
-    if (strcmp(w, "stats") == 0) {
-        uint32_t n = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 144;
-        Serial.printf("[stats] %lu of %lu summaries (10 min each)\n", (unsigned long)(n < Store::statsCount() ? n : Store::statsCount()),
-                      (unsigned long)Store::statsCount());
-        Serial.println("time,setC,avgC,rmsC,inBand%,overC,underC,moves,motorS,pos1,pos2,gain,active%,warn,atEnd");
-        DumpCtx ctx = { this, 0 };
-        Store::statsEach(n, [](const StatSummary& x, void* c) {
-            const Ui* ui = ((DumpCtx*)c)->ui;
-            ui->printStamp(x.time);
-            Serial.printf(",");  printFixed(x.setT, 10);
-            Serial.printf(",");  printFixed(x.avgT, 10);
-            Serial.printf(",");  printFixed(x.rmsC, 100);
-            Serial.printf(",%u,", x.inBand);
-            printFixed(x.maxOver, 10);  Serial.printf(",");
-            printFixed(x.maxUnder, 10); Serial.printf(",%u,%u,", x.moves, x.motorS);
-            if (x.pos1 == 0xFFFF) Serial.printf("-,"); else Serial.printf("%u.%u,", x.pos1 / 10, x.pos1 % 10);
-            if (x.pos2 == 0xFFFF) Serial.printf("-,"); else Serial.printf("%u.%u,", x.pos2 / 10, x.pos2 % 10);
-            Serial.printf("%lu,%u,%u,%u\n", (unsigned long)x.gain10 * 10, x.activePct, x.flags & 1, (x.flags >> 2) & 1);
-        }, &ctx);
-        Serial.println("[stats] end");
-        return true;
-    }
     if (strcmp(w, "raw") == 0) {
         uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 1;
         uint32_t n = hours * 120;
-        uint32_t cnt = _raw.count();
+        uint32_t cnt = Store::rawCount();
         if (n > cnt) n = cnt;
-        Serial.printf("[raw] %lu of %lu records (30 s each)\n", (unsigned long)n, (unsigned long)cnt);
-        Serial.println("time,tempC,setC,pos1,pos2,slopeC/min,gain");
-        for (uint32_t i = cnt - n; i < cnt; i++) {
-            const StatRaw& r = _raw.at(i);
-            printStamp(r.time);
+        Serial.printf("[raw] %lu of %lu records (30 s each, flash)\n", (unsigned long)n, (unsigned long)cnt);
+        Serial.println("time,tempC,setC,pos1,pos2,slopeC/min,gain,alpha,b,sigmaB,betaC,d,Q,uCmd%,flags");
+        DumpCtx ctx = { this, 0 };
+        Store::rawEach(n, [](const StatRaw& r, void* c) {
+            const Ui* ui = ((DumpCtx*)c)->ui;
+            ui->printStamp(r.time);
             Serial.printf(",");
             if (r.temp == -32768) Serial.printf("-"); else printFixed(r.temp, 10);
             Serial.printf(",");  printFixed(r.setT, 10);
@@ -797,8 +800,16 @@ bool Ui::serialCommand(const char* line) {
             Serial.printf(",");
             if (r.pos2 < 0) Serial.printf("-"); else printFixed(r.pos2, 10);
             Serial.printf(",");  printFixed(r.slope, 100);
-            Serial.printf(",%lu\n", (unsigned long)r.gain10 * 10);
-        }
+            Serial.printf(",%lu,", (unsigned long)r.gain10 * 10);
+            printFixed(r.alpha, 1000);  Serial.printf(",");
+            printFixed(r.b, 1000);      Serial.printf(",");
+            printFixed(r.sigmaB, 1000); Serial.printf(",");
+            printFixed(r.beta, 100);    Serial.printf(",");
+            printFixed(r.d, 10000);     Serial.printf(",");
+            printFixed(r.q, 1000);      Serial.printf(",");
+            printFixed(r.uCmd, 10);
+            Serial.printf(",%u\n", r.flags);
+        }, &ctx);
         Serial.println("[raw] end");
         return true;
     }

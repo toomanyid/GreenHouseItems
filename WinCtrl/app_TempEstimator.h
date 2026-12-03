@@ -33,6 +33,11 @@ struct TmParams {
     uint8_t badCount = 18;          // 10초 × 18 = 3분
 };
 
+// 한국 중부 월별 평년값 (서울 근처, 대략): β = 월평균 기온, γ = 일교차의 절반. month 1~12
+namespace TempClimate {
+    void normal(uint8_t month, float& beta, float& gamma);
+}
+
 class TempEstimator {
 public:
     void begin(const TmParams& p, float T0, float beta0, float gamma);
@@ -55,7 +60,7 @@ public:
 private:
     TmParams _p;
     float _x[5] = {};
-    float _P[5][5] = {};
+    float _cov[5][5] = {};
     float _gamma = 5;
     float _innov = 0;
     bool  _healthy = true;
