@@ -42,11 +42,9 @@ uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t t
     float uAvg = _sumU / _n;
     _sumT = _sumU = 0; _n = 0;
     float S = 0, hour = 12;
-    uint32_t day = 0;
     if (clockS) {
         S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
         hour = (clockS % 86400) / 3600.0f;
-        day = clockS / 86400;
     }
     if (!_started) {
         TmParams p = _ep;
@@ -54,7 +52,7 @@ uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t t
         _started = true;
         _lastCtlMs = now;
     } else if (clockS) {
-        _est.step(dt, _Tm, uAvg, S, hour, day);
+        _est.step(dt, _Tm, uAvg, S, hour);
     }
     for (uint8_t i = 7; i > 0; i--) _hist[i] = _hist[i - 1];
     _hist[0] = _Tm;
@@ -106,8 +104,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     // 추정기가 이상하면 단순 규칙으로, 추정기는 처음부터
     if (!_est.healthy() && !_fallback) {
         _fallback = true; _fbUntil = now + _r.fbHoldMs;
-        TmParams p = _ep; p.C = _est.C(); p.UA = _est.UA();
-        _est.begin(p, _Tm, _est.beta(), _est.gamma());
+        _est.begin(_ep, _Tm, _est.beta(), _est.gamma());
         _integ = 0;
     }
     if (_fallback && (int32_t)(now - _fbUntil) >= 0 && _est.healthy()) _fallback = false;

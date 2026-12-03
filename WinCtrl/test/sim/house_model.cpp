@@ -10,7 +10,8 @@
 //   남은 저온은 거의 구름 때 창을 다 닫은 채 생긴 것 (창으로 막을 수 없음)
 //   값 고르기: 여유 0.5→1.0, Kp 0.3→0.2, 불감대 0.01→0.015, 적분 한계 0.3→1.0, qBeta 0.01→0.001, qB 0.01→0.03
 //   이 모형에서는 두 창 효과가 평균 개도로만 정해져서 한 창 기능의 이득이 보이지 않는다.
-//   C, UA 하루 보정은 이 모형에서 동작하지 않았다 (보고 참고).
+//   C, UA 하루 보정은 이 모형에서 동작하지 않았고, 틀린 값이 들어가면 나빠져서 고정했다 (2026-12-03).
+//   제어기의 C, UA를 틀리게 넣은 결과: C 2.5 → 밴드 안 70%, C 0.4 → 모터 1101초, UA 0.02 → 72%
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -52,7 +53,6 @@ static const int NSC = sizeof(SC) / sizeof(SC[0]);
 struct Res {
     double segMin = 0, inBand = 0, lowMin = 0, lowOpenMin = 0, highMin = 0, worst = 0;
     unsigned moves = 0; double motorS = 0;
-    double cEst[8] = {}; double uaEst[8] = {}; int nDays = 0;
 };
 
 // 두 제어기를 같은 모양으로 부르기
@@ -64,7 +64,7 @@ struct NewCtl {
 #define ENVF(st, f) if (getenv("P_" #f)) st.f = (float)atof(getenv("P_" #f));
         ENVF(rp, setMargin) ENVF(rp, Kp) ENVF(rp, Ki) ENVF(rp, asym) ENVF(rp, kSigma) ENVF(rp, openRate) ENVF(rp, closeRate)
         ENVF(rp, duMin) ENVF(rp, bOneOn) ENVF(rp, bOneOff) ENVF(rp, emgDrop) ENVF(rp, iMax)
-        ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0) ENVF(ep, C) ENVF(ep, UA) ENVF(ep, CMin) ENVF(ep, CMax) ENVF(ep, UAMin) ENVF(ep, UAMax)
+        ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0) ENVF(ep, C) ENVF(ep, UA)
         if (getenv("P_ctlS")) rp.ctlMs = (uint32_t)(atof(getenv("P_ctlS")) * 1000);
         r.setSetpoint((int16_t)lround(s.Tset * 10));
         r.begin(ep, rp, (float)s.betaGuess, (float)gamma);
@@ -173,13 +173,9 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
         const TempRegulator* r = ctl.reg();
         if (csv && e % 30 == 0) {
             fprintf(csv, "%.4f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f", e / 3600.0, T, sc.Tset, uPhys, alpha * S, b, tout);
-            if (r) fprintf(csv, ",%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d", r->est().alpha() * S, r->est().b(), r->est().tout((float)h),
-                           r->Q(), r->est().C(), r->est().UA(), r->last().fallback ? 1 : 0);
+            if (r) fprintf(csv, ",%.3f,%.3f,%.3f,%.3f,%d", r->est().alpha() * S, r->est().b(), r->est().tout((float)h),
+                           r->Q(), r->last().fallback ? 1 : 0);
             fprintf(csv, "\n");
-        }
-        // 하루 보정은 날이 바뀐 뒤 첫 추정에서 한다. 0시 20분에 그 전날 결과를 본다
-        if (r && day > 0 && e % 86400 == 1200 && res.nDays < 8) {
-            res.cEst[res.nDays] = r->est().C(); res.uaEst[res.nDays] = r->est().UA(); res.nDays++;
         }
     }
     return res;
@@ -200,17 +196,12 @@ void sweep(const char* who, int only, unsigned seeds) {
             a.segMin += r.segMin; a.inBand += r.inBand; a.lowMin += r.lowMin; a.lowOpenMin += r.lowOpenMin;
             a.highMin += r.highMin; a.moves += r.moves; a.motorS += r.motorS;
             if (r.worst < worst) worst = r.worst;
-            if (sd == 1) { a.nDays = r.nDays; for (int k = 0; k < 8; k++) { a.cEst[k] = r.cEst[k]; a.uaEst[k] = r.uaEst[k]; } }
         }
         double n = seeds, days = SC[i].days;
         if (i < 5) { tb += a.segMin > 0 ? 100 * a.inBand / a.segMin : 0; tl += a.lowMin / n; tlo += a.lowOpenMin / n; th += a.highMin / n; tm += a.motorS / n; tmv += a.moves / n; ns++; }
         if (!quiet) printf("%-22s %7.0f %7.1f%% %7.1f %8.1f %7.1f %+7.2f %6.0f %7.0f\n", SC[i].name, a.segMin / n / days,
                a.segMin > 0 ? 100 * a.inBand / a.segMin : 0, a.lowMin / n / days, a.lowOpenMin / n / days,
                a.highMin / n / days, worst, a.moves / n / days, a.motorS / n / days);
-        if (!quiet && SC[i].days > 1 && a.nDays) {
-            printf("    날마다 C 추정:"); for (int k = 0; k < a.nDays; k++) printf(" %.2f", a.cEst[k]);
-            printf("   UA 추정:"); for (int k = 0; k < a.nDays; k++) printf(" %.3f", a.uaEst[k]); printf("\n");
-        }
     }
     if (ns) printf("[%s] 1~5 평균: 밴드안 %.1f%% | 저온 %.0f분 (열린 채 %.1f분) | 고온 %.0f분 | 동작 %.0f번 | 모터 %.0f초\n",
                    who, tb / ns, tl / ns, tlo / ns, th / ns, tmv / ns, tm / ns);
@@ -221,7 +212,7 @@ int main(int argc, char** argv) {
     if (getenv("SENS")) sensLagS = atof(getenv("SENS"));
     if (argc > 1 && !strcmp(argv[1], "csv")) {
         int i = argc > 2 ? atoi(argv[2]) - 1 : 3; unsigned sd = argc > 3 ? (unsigned)atoi(argv[3]) : 1;
-        printf("h,T,Tset,u,aS,b,tout,aS_est,b_est,tout_est,Q,C_est,UA_est,fallback\n");
+        printf("h,T,Tset,u,aS,b,tout,aS_est,b_est,tout_est,Q,fallback\n");
         run<NewCtl>(SC[i], sd, stdout);
         return 0;
     }

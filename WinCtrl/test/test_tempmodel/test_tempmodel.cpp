@@ -33,7 +33,7 @@ static void test_estimator_finds_b() {
     for (int k = 0; k < 6 * 180; k++) {                       // 10초 × 3시간
         double u = (k / 60) % 2 ? 0.3 : 0.1;                   // 10분마다 0.1 ↔ 0.3
         for (int s = 0; s < 10; s++) T += (a * S - (0.05 + b * u) * (T - out)) / 60.0;
-        e.step(1.0f / 6, (float)T, (float)u, (float)S, 12, 1);
+        e.step(1.0f / 6, (float)T, (float)u, (float)S, 12);
     }
     CHECK(e.healthy());
     CHECK(fabsf(e.T() - (float)T) < 0.2f);

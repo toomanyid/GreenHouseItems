@@ -78,4 +78,4 @@ sh test/check_compile.sh   # 아두이노 쪽 파일을 가짜 헤더(test/stubs
 - 남은 것: 멀티미터로 모듈 R_IS/L_IS와 GND 사이 저항(원래 저항이 남았는지), 전류계로 `BTS_KILIS`, 온도 반응(손으로 쥐기)과 끊김(선 빼기), 실제 온도계와 비교, MC를 단 뒤 MC 전압과 본 빌드.
 
 실물로 맞춰야 하는 임시 값은 `README.md`의 "실물로 맞춰야 하는 값"에 있다.
-- 2026-12-03: 온도제어를 새 사양(하우스 모형 + 확장 칼만필터 + 필요 냉각량 Q*)으로 다시 쓰는 중. 1차는 시뮬레이터 검증까지: `app_TempEstimator`, `app_TempRegulator`, `Sun`, `test/sim/house_model.cpp`, `test/test_tempmodel`. 펌웨어는 아직 옛 `app_TempControl`을 쓴다. 창 두 대는 u = 두 창 평균, b̂가 크면(센 바람) 한 창부터 연다. 위치(위도·경도)는 설정 값이 될 것이고 기본은 한국 중부(36.5, 127.5).
+- 2026-12-03: 온도제어를 새 사양(하우스 모형 + 확장 칼만필터 + 필요 냉각량 Q*)으로 다시 쓰는 중. 1차는 시뮬레이터 검증까지: `app_TempEstimator`, `app_TempRegulator`, `Sun`, `test/sim/house_model.cpp`, `test/test_tempmodel`. 펌웨어는 아직 옛 `app_TempControl`을 쓴다. 창 두 대는 u = 두 창 평균, b̂가 크면(센 바람) 한 창부터 연다. C(1), UA(0.05)는 고정(하루 보정 뺌), 저온 경보 없음 (2026-12-03 사용자 결정). 위치(위도·경도)는 설정 값이 될 것이고 기본은 한국 중부(36.5, 127.5).
