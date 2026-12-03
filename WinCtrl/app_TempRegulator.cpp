@@ -1,0 +1,216 @@
+#include "app_TempRegulator.h"
+#include "Clock.h"
+#include "Sun.h"
+#include <math.h>
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+void TempRegulator::begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma) {
+    _ep = ep; _r = rp;
+    _est.begin(ep, _set, beta0, gamma);
+    _started = false;
+    _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0;
+    _integ = 0; _one = false; _fallback = false; _lowSince = 0; _lowAlarm = false;
+    _deficit = 0; _sunsetDay = 0xFFFFFFFF;
+}
+
+float TempRegulator::openingOf(const WinView& w) const {
+    if (w.posState != PosState::VALID || w.limit <= w.home) return 0;
+    return clampf((float)(w.pos - w.home) / (float)(w.limit - w.home), 0, 1);
+}
+
+uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t temp, bool paused,
+                            const WinView v[2], Job jobs[2]) {
+    _uNow = 0.5f * (openingOf(v[0]) + openingOf(v[1]));
+    if (!valid) { _rawN = 0; _n = 0; _sumT = _sumU = 0; _lastEstMs = now; return 0; }
+
+    // 짧은 가운데값(3개)으로 튀는 값을 거른다
+    _raw[2] = _raw[1]; _raw[1] = _raw[0]; _raw[0] = temp;
+    if (_rawN < 3) _rawN++;
+    int16_t m = temp;
+    if (_rawN == 3) {
+        int16_t a = _raw[0], b = _raw[1], c = _raw[2];
+        m = (a > b) ? ((b > c) ? b : (a > c ? c : a)) : ((a > c) ? a : (b > c ? c : b));
+    }
+    _sumT += m / 10.0f; _sumU += _uNow; _n++;
+    if (now - _lastEstMs < _r.estMs) return 0;
+
+    // --- 10초: 평균 → 추정기 ---
+    float dt = (now - _lastEstMs) / 60000.0f;
+    _lastEstMs = now;
+    _Tm = _sumT / _n;
+    float uAvg = _sumU / _n;
+    _sumT = _sumU = 0; _n = 0;
+    float S = 0, hour = 12;
+    uint32_t day = 0;
+    if (clockS) {
+        S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+        hour = (clockS % 86400) / 3600.0f;
+        day = clockS / 86400;
+    }
+    if (!_started) {
+        TmParams p = _ep;
+        _est.begin(p, _Tm, _est.beta(), _est.gamma());
+        _started = true;
+        _lastCtlMs = now;
+    } else if (clockS) {
+        _est.step(dt, _Tm, uAvg, S, hour, day);
+    }
+    for (uint8_t i = 7; i > 0; i--) _hist[i] = _hist[i - 1];
+    _hist[0] = _Tm;
+    if (_histN < 8) _histN++;
+    if (paused) { _lastCtlMs = now; return 0; }
+
+    // 긴급 닫기: 30초 동안 0.5℃ 넘게 떨어지면 닫는 쪽만 바로 판단
+    if (_histN > _r.emgSteps && _hist[0] - _hist[_r.emgSteps] <= -_r.emgDrop) {
+        uint8_t k = decide(now, clockS, v, jobs, true);
+        if (k) return k;
+    }
+    if (now - _lastCtlMs < _r.ctlMs) return 0;
+    float dtCtl = (now - _lastCtlMs) / 60000.0f;
+    _lastCtlMs = now;
+    (void)dtCtl;
+    return decide(now, clockS, v, jobs, false);
+}
+
+uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2], Job jobs[2], bool closeOnly) {
+    const float dtCtl = _r.ctlMs / 60000.0f;
+    Log& L = _log;
+    L = Log();
+    L.ms = now; L.Tset = _set; L.uNow = _uNow; L.emergency = closeOnly;
+
+    // 그날의 해 지는 시각
+    float S = 0, hour = 12;
+    if (clockS) {
+        S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+        hour = (clockS % 86400) / 3600.0f;
+        uint32_t day = clockS / 86400;
+        if (day != _sunsetDay) {
+            _sunsetDay = day;
+            _sunsetS = Sun::sunsetOfDay(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+            uint32_t ref = _sunsetS > _r.sunsetLeadS ? _sunsetS - _r.sunsetLeadS : 0;
+            _sRef = Sun::pattern(clockS - clockS % 86400 + ref, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+            _deficit = 0;
+        }
+    }
+    L.S = S;
+
+    // 밤: 닫고 멈춘다
+    if (clockS && S <= 0) {
+        L.night = true; L.T = _Tm; L.uMax = 0; L.uCmd = 0;
+        _integ = 0; _lowSince = 0; _lowAlarm = false;
+        _logged = true;
+        return makeJobs(0, true, v, jobs);
+    }
+
+    // 추정기가 이상하면 단순 규칙으로, 추정기는 처음부터
+    if (!_est.healthy() && !_fallback) {
+        _fallback = true; _fbUntil = now + _r.fbHoldMs;
+        TmParams p = _ep; p.C = _est.C(); p.UA = _est.UA();
+        _est.begin(p, _Tm, _est.beta(), _est.gamma());
+        _integ = 0;
+    }
+    if (_fallback && (int32_t)(now - _fbUntil) >= 0 && _est.healthy()) _fallback = false;
+    bool fb = _fallback || !clockS;
+    L.fallback = fb;
+
+    float uMax = 1;
+    uint32_t tod = clockS % 86400;
+    if (clockS && _sunsetS < 86400 && tod + _r.sunsetLeadS >= _sunsetS && _sRef > 0)
+        uMax = clampf(S / _sRef, 0, 1);
+    L.uMax = uMax;
+
+    float uT;
+    float T = fb ? _Tm : _est.T();
+    L.T = T;
+    if (fb) {
+        uT = _uNow;
+        if (_Tm >= _set + _r.fbHigh) uT = _uNow + _r.fbStep;
+        else if (_Tm <= _set) uT = _uNow - 2 * _r.fbStep;
+        uT = clampf(uT, 0, uMax);
+        L.Q = 0;
+    } else {
+        float target = _set + _r.setMargin;
+        float e = T - target;
+        float kp = e < 0 ? _r.Kp * _r.asym : _r.Kp;
+        float ki = e < 0 ? _r.Ki * _r.asym : _r.Ki;
+        float To = _est.tout(hour);
+        float qff = _est.alpha() * S + _est.d() - _est.UA() * (target - To);
+        float bUp = _est.b() + _r.kSigma * _est.sigmaB();
+        float dT = T - To;
+        if (dT < _r.dTMin) dT = _r.dTMin;
+        float inew = closeOnly ? _integ : clampf(_integ + ki * e * dtCtl, -_r.iMax, _r.iMax);
+        float Q = qff + kp * e + inew;
+        float ucmd = Q / (bUp * dT);
+        // 한계에 닿아 있고 명령이 바깥 방향이면 적분을 멈춘다
+        if ((ucmd >= uMax && e > 0) || (ucmd <= 0 && e < 0)) {
+            Q = qff + kp * e + _integ;
+            ucmd = Q / (bUp * dT);
+        } else {
+            _integ = inew;
+        }
+        uT = clampf(ucmd, 0, uMax);
+        L.alpha = _est.alpha(); L.b = _est.b(); L.sigmaB = _est.sigmaB(); L.beta = _est.beta();
+        L.d = _est.d(); L.tout = To; L.Q = Q;
+        // 열 부족량: 창으로 해결할 수 없는 것
+        if (!closeOnly) {
+            if (Q < 0) _deficit += -Q * dtCtl;
+            if (Q < _r.lowAlarmQ) { if (!_lowSince) _lowSince = now | 1; else if (now - _lowSince >= _r.lowAlarmMs) _lowAlarm = true; }
+            else { _lowSince = 0; _lowAlarm = false; }
+        }
+        // 센 바람이면 한 창 (b̂ 문턱 두 개)
+        if (!_one && _est.b() >= _r.bOneOn) _one = true;
+        else if (_one && _est.b() <= _r.bOneOff) _one = false;
+    }
+    L.oneWin = _one;
+
+    // 열기는 천천히, 닫기는 빠르게
+    uT = clampf(uT, _uNow - _r.closeRate * dtCtl, _uNow + _r.openRate * dtCtl);
+    if (closeOnly && uT > _uNow) uT = _uNow;
+    L.uCmd = uT;
+    _logged = true;
+    bool toZero = uT <= 0.0005f && _uNow > 0.0005f;
+    bool closeHard = uT <= 0.0005f && T < _set - _r.closeBelow;
+    if (fabsf(uT - _uNow) < _r.duMin && !toZero && !closeHard) return 0;
+    return makeJobs(uT, closeHard, v, jobs);
+}
+
+uint8_t TempRegulator::makeJobs(float uT, bool closeHard, const WinView v[2], Job jobs[2]) {
+    float u[2] = { openingOf(v[0]), openingOf(v[1]) };
+    float rem = 2 * uT;
+    uint8_t nE = 0;
+    for (uint8_t i = 0; i < 2; i++) { if (v[i].eligible) nE++; else rem -= u[i]; }
+    if (rem < 0) rem = 0;
+    float want[2] = { u[0], u[1] };
+    if (nE == 2) {
+        if (_one) {
+            uint8_t a = _r.oneWin & 1, b = a ^ 1;
+            want[a] = clampf(rem, 0, 1);
+            want[b] = clampf(rem - 1, 0, 1);
+        } else {
+            want[0] = want[1] = clampf(rem / 2, 0, 1);
+        }
+    } else if (nE == 1) {
+        for (uint8_t i = 0; i < 2; i++) if (v[i].eligible) want[i] = clampf(rem, 0, 1);
+    }
+
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < 2; i++) {
+        const WinView& w = v[i];
+        if (!w.eligible || w.posState == PosState::UNKNOWN) continue;
+        Job j = {};
+        j.source = JobSource::TEMP_CONTROL;
+        j.window = i;
+        if (closeHard) {
+            if (w.posState == PosState::CLOSED) continue;
+            j.type = JobType::CLOSE; j.target = -1;
+        } else {
+            cs_t t = (cs_t)lroundf(w.home + want[i] * (w.limit - w.home));
+            if (w.posState == PosState::VALID && (t - w.pos < 30 && w.pos - t < 30)) continue;
+            if (w.posState == PosState::CLOSED && want[i] <= 0) continue;
+            j.type = JobType::MOVE; j.target = t;
+        }
+        jobs[n++] = j;
+    }
+    return n;
+}
