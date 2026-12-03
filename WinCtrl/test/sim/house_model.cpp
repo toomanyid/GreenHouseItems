@@ -64,7 +64,7 @@ struct NewCtl {
 #define ENVF(st, f) if (getenv("P_" #f)) st.f = (float)atof(getenv("P_" #f));
         ENVF(rp, setMargin) ENVF(rp, Kp) ENVF(rp, Ki) ENVF(rp, asym) ENVF(rp, kSigma) ENVF(rp, openRate) ENVF(rp, closeRate)
         ENVF(rp, duMin) ENVF(rp, bOneOn) ENVF(rp, bOneOff) ENVF(rp, emgDrop) ENVF(rp, iMax)
-        ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0)
+        ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0) ENVF(ep, C) ENVF(ep, UA) ENVF(ep, CMin) ENVF(ep, CMax) ENVF(ep, UAMin) ENVF(ep, UAMax)
         if (getenv("P_ctlS")) rp.ctlMs = (uint32_t)(atof(getenv("P_ctlS")) * 1000);
         r.setSetpoint((int16_t)lround(s.Tset * 10));
         r.begin(ep, rp, (float)s.betaGuess, (float)gamma);

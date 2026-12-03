@@ -14,6 +14,7 @@
 //  - 열기는 천천히, 닫기는 빠르게. 해 지기 전에는 최대 개도를 미리 낮추고, 밤에는 닫고 멈춘다
 //  - 10초마다 긴급 닫기: 30초에 0.5℃ 넘게 떨어지면 1분을 기다리지 않고 닫는 쪽만 한다
 //  - 창 두 대: u = 두 창 평균 개도. b̂가 크면(센 바람) 한 창부터 연다 (2026-12-03 사용자 결정)
+//  - 저온 경보는 두지 않는다 (2026-12-03 사용자 결정: 아침에 데워지는 동안 매일 뜸). 열 부족량 누적만 남긴다
 //  - 추정기가 이상하거나 시계가 없으면 단순 규칙(설정+2℃에서 열고 설정에서 닫기)
 // ============================================================
 
@@ -36,8 +37,6 @@ struct TrParams {
     float closeBelow = 0.5f;         // 개도 0에서도 설정 − 이만큼 아래면 완전히 닫는다(CLOSE)
     float bOneOn = 1.8f, bOneOff = 1.4f;   // b̂가 이 위면 한 창, 이 아래로 오면 두 창
     uint8_t oneWin = 0;              // 한 창일 때 먼저 여는 창
-    float lowAlarmQ = -0.05f;        // Q*가 이 아래로 30분 이어지면 저온 경보
-    uint32_t lowAlarmMs = 1800000;
     float fbStep = 0.1f;             // 단순 규칙: 한 번에 여는 양 (닫기는 2배)
     float fbHigh = 2.0f;
     uint32_t fbHoldMs = 1800000;     // 추정기가 이상하면 이 시간 단순 규칙으로
@@ -71,7 +70,6 @@ public:
     bool  newLog() { bool n = _logged; _logged = false; return n; }
     float uNow() const { return _uNow; }
     float Q() const { return _log.Q; }
-    bool  lowAlarm() const { return _lowAlarm; }
     float deficitToday() const { return _deficit; }     // 그날 열 부족량 누적 (℃/분 × 분)
 
 private:
@@ -101,8 +99,6 @@ private:
     float _sRef = 0;
     bool  _fallback = false;
     uint32_t _fbUntil = 0;
-    uint32_t _lowSince = 0;
-    bool  _lowAlarm = false;
     float _deficit = 0;
     Log   _log = {};
     bool  _logged = false;

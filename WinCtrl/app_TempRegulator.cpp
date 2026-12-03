@@ -10,7 +10,7 @@ void TempRegulator::begin(const TmParams& ep, const TrParams& rp, float beta0, f
     _est.begin(ep, _set, beta0, gamma);
     _started = false;
     _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0;
-    _integ = 0; _one = false; _fallback = false; _lowSince = 0; _lowAlarm = false;
+    _integ = 0; _one = false; _fallback = false;
     _deficit = 0; _sunsetDay = 0xFFFFFFFF;
 }
 
@@ -98,7 +98,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     // 밤: 닫고 멈춘다
     if (clockS && S <= 0) {
         L.night = true; L.T = _Tm; L.uMax = 0; L.uCmd = 0;
-        _integ = 0; _lowSince = 0; _lowAlarm = false;
+        _integ = 0;
         _logged = true;
         return makeJobs(0, true, v, jobs);
     }
@@ -153,11 +153,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
         L.alpha = _est.alpha(); L.b = _est.b(); L.sigmaB = _est.sigmaB(); L.beta = _est.beta();
         L.d = _est.d(); L.tout = To; L.Q = Q;
         // 열 부족량: 창으로 해결할 수 없는 것
-        if (!closeOnly) {
-            if (Q < 0) _deficit += -Q * dtCtl;
-            if (Q < _r.lowAlarmQ) { if (!_lowSince) _lowSince = now | 1; else if (now - _lowSince >= _r.lowAlarmMs) _lowAlarm = true; }
-            else { _lowSince = 0; _lowAlarm = false; }
-        }
+        if (!closeOnly && Q < 0) _deficit += -Q * dtCtl;
         // 센 바람이면 한 창 (b̂ 문턱 두 개)
         if (!_one && _est.b() >= _r.bOneOn) _one = true;
         else if (_one && _est.b() <= _r.bOneOff) _one = false;
