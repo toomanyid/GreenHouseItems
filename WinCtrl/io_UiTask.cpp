@@ -16,6 +16,7 @@
 #include "io_Debug.h"
 #include "io_Stats.h"
 #include "app_TempRegulator.h"
+#include "io_Net.h"
 #include "dev_Rtc.h"
 #include "Clock.h"
 
@@ -109,16 +110,16 @@ const FieldDef SOUND_FIELDS[S_COUNT] = {
 };
 
 const char* const TOP_ITEMS[] = {
-    "HARDWARE", "WINDOW 1", "WINDOW 2", "CALIBRATE", "TEMP CONTROL", "DIAG", "SOUND", "ERROR LOG", "INFO", "CLOCK", "EXIT"
+    "HARDWARE", "WINDOW 1", "WINDOW 2", "CALIBRATE", "TEMP CONTROL", "DIAG", "SOUND", "ERROR LOG", "INFO", "CLOCK", "WIFI", "EXIT"
 };
-const uint8_t TOP_COUNT = 11;
+const uint8_t TOP_COUNT = 12;
 
 // NOTICE: 켤 때의 경고 화면들. 짧게 누를 때마다 다음 장, 마지막 장에서 누르면 MAIN
 enum class Screen : uint8_t { SPLASH, NOTICE, MAIN, MENU };
 enum NoticePage : uint8_t { NP_MC = Fmt::BASIC_MC, NP_HOME = Fmt::BASIC_HOME, NP_TEMP = Fmt::BASIC_TEMP, NP_MOTOR };
 
 enum class Level : uint8_t {
-    TOP, LIST, EDIT, CAL_SELECT, CAL_CONFIRM, CAL_RUN, CAL_RESULT, CAL_SAVE, DIAG, LOG, INFO, MSG
+    TOP, LIST, EDIT, CAL_SELECT, CAL_CONFIRM, CAL_RUN, CAL_RESULT, CAL_SAVE, DIAG, LOG, INFO, WIFI, MSG
 };
 
 enum class ListKind : uint8_t { WIN, TEMP, SOUND, HW, CLOCK };
@@ -350,6 +351,12 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     _rtc.begin();
     syncClock(millis());
     Store::rawBegin();
+    {
+        char token[64];
+        int64_t owner;
+        Store::loadBot(token, sizeof(token), owner);
+        Net::begin(token, owner);
+    }
     {
         float beta, gamma;
         TempClimate::normal(4, beta, gamma);       // 시계를 읽으면 그 달 값으로 다시 시작
@@ -646,6 +653,13 @@ void Ui::saveClockField(uint32_t now) {
     }
 }
 
+// 정수를 소수 글로 (float를 쓰지 않는다). none이면 "-"
+static void fmtFixed(char* out, size_t n, int32_t v, int32_t div, bool none) {
+    if (none) { snprintf(out, n, "-"); return; }
+    int32_t a = v < 0 ? -v : v;
+    snprintf(out, n, "%s%ld.%ld", v < 0 ? "-" : "", (long)(a / div), (long)(a % div));
+}
+
 // 새 온도제어 그림자 (1초마다). 창 정보는 제어 태스크의 온도제어와 같은 조건으로 만든다
 void Ui::shadowTick(uint32_t now, uint32_t clockS) {
     if (clockS) {
@@ -731,6 +745,24 @@ void Ui::statsTick(uint32_t now) {
         r.flags = (uint8_t)(m.flags | (rtc ? 32 : 0));
         uint32_t before = Store::rawCount();
         Store::rawAppend(r);
+        {
+            // 텔레그램 /status 답 (30초마다 새로)
+            char t[400], tt[8], st[8], p1[8], p2[8];
+            fmtFixed(tt, sizeof(tt), r.temp, 10, r.temp == -32768);
+            fmtFixed(st, sizeof(st), r.setT, 10, false);
+            fmtFixed(p1, sizeof(p1), r.pos1, 10, r.pos1 < 0);
+            fmtFixed(p2, sizeof(p2), r.pos2, 10, r.pos2 < 0);
+            DateTime d = Clock::fromSeconds(sec);
+            char when[24];
+            if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
+            else strcpy(when, "시계 없음");
+            snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n온도 %s / 설정 %s%s\n창1 %s%% 창2 %s%%\n"
+                     "새 제어(그림자) 개도 %u.%u%%%s\n기록 %lu건",
+                     PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, tt, st,
+                     _st.temp.paused ? " (멈춤)" : "", p1, p2, (unsigned)(r.uCmd / 10), (unsigned)(r.uCmd % 10),
+                     (r.flags & 2) ? " 단순 규칙" : ((r.flags & 8) ? " 밤" : ""), (unsigned long)Store::rawCount());
+            Net::setStatusText(t);
+        }
         if (Dbg::on(Dbg::ACTION) && Store::rawCount() <= before)
             Serial.println("[raw] flash write FAILED: 10 min of records dropped");
     }
@@ -781,6 +813,58 @@ bool Ui::serialCommand(const char* line) {
         else Serial.printf("[clock] not set (RTC %s)\n", _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
         return true;
     }
+    if (strcmp(w, "wifi") == 0) {
+        if (strcmp(arg, "forget") == 0) { Net::forget(); Serial.println("[net] forgetting WiFi"); return true; }
+        if (*arg) {
+            // 마지막 낱말이 비밀번호, 그 앞이 이름 (이름에 띄어쓰기가 있어도 된다)
+            const char* sp = strrchr(arg, ' ');
+            if (!sp) { Serial.println("[net] usage: wifi NAME PASSWORD | wifi forget | wifi"); return true; }
+            char ssid[33] = {};
+            size_t len = (size_t)(sp - arg);
+            while (len && arg[len - 1] == ' ') len--;
+            if (len == 0 || len > 32 || strlen(sp + 1) > 64) { Serial.println("[net] name 1~32, password up to 64 chars"); return true; }
+            memcpy(ssid, arg, len);
+            Net::connect(ssid, sp + 1);
+            Serial.printf("[net] connecting to '%s' (saved by ESP32)\n", ssid);
+            return true;
+        }
+        Net::Info n = Net::info();
+        const char* st = n.state == Net::State::CONNECTED ? "connected" : n.state == Net::State::CONNECTING ? "not connected"
+                       : n.state == Net::State::WPS ? "WPS running" : "not set";
+        Serial.printf("[net] WiFi %s, '%s', %s, %d dBm | telegram %s%s | last: %s\n", st, n.ssid, n.ip[0] ? n.ip : "-",
+                      n.rssi, !n.botSet ? "not set" : (n.botOk ? "ok" : "no reply"), n.otaRunning ? " (updating)" : "", n.last);
+        return true;
+    }
+    if (strcmp(w, "wps") == 0) {
+        Net::startWps();
+        Serial.println("[net] WPS started: press the router's WPS button within 2 minutes");
+        return true;
+    }
+    if (strcmp(w, "tg") == 0) {
+        char token[64];
+        int64_t owner;
+        Store::loadBot(token, sizeof(token), owner);
+        if (strncmp(arg, "token ", 6) == 0) {
+            const char* t = arg + 6;
+            while (*t == ' ') t++;
+            if (strlen(t) >= sizeof(token) || !strchr(t, ':')) { Serial.println("[net] token looks wrong (123456:ABC...)"); return true; }
+            strcpy(token, t);
+        } else if (strncmp(arg, "chat ", 5) == 0) {
+            owner = strtoll(arg + 5, nullptr, 10);
+        } else if (*arg) {
+            Serial.println("[net] usage: tg | tg token 123456:ABC... | tg chat 123456789");
+            return true;
+        }
+        if (*arg) {
+            bool ok = Store::saveBot(token, owner);
+            Net::setBot(token, owner);
+            Serial.printf("[net] telegram settings %s\n", ok ? "saved" : "NOT SAVED");
+        }
+        size_t tl = strlen(token);
+        Serial.printf("[net] telegram token %s%s, owner chat %lld%s\n", tl ? "...": "(none)", tl > 6 ? token + tl - 6 : "",
+                      (long long)owner, owner ? "" : " (none: send any message to the bot to learn it)");
+        return true;
+    }
     if (strcmp(w, "raw") == 0) {
         uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 1;
         uint32_t n = hours * 120;
@@ -827,6 +911,13 @@ void Ui::tick() {
     Dbg::poll([](const char* l) { return s_ui.serialCommand(l); });
     debugLog(now);
     statsTick(now);
+    // 텔레그램 업데이트를 마쳤으면 모아 둔 30초 원본을 플래시에 쓰고 다시 켠다
+    if (Net::restartRequested()) {
+        Store::rawFlush();
+        Serial.println("[net] restarting after update");
+        delay(300);
+        ESP.restart();
+    }
 
     // 보내지 못한 잡과 설정은 다시 보낸다
     if (_jobPending && ControlTask::sendJob(_pendingJob)) _jobPending = false;
@@ -1843,6 +1934,7 @@ void Ui::menuShort(uint32_t now) {
             // 지금 시각에서 시작한다 (RTC가 없거나 맞춘 적이 없으면 2026-01-01 00:00)
             if (!clockNow(millis(), _clkEdit)) _clkEdit = { 2026, 1, 1, 0, 0, 0 };
             _list = ListKind::CLOCK; _idx = 0; _lv = Level::LIST; break;
+        case 10: _page = 0; _lv = Level::WIFI; break;
         default: exitMenu(); break;
         }
         break;
@@ -1892,6 +1984,11 @@ void Ui::menuShort(uint32_t now) {
     case Level::LOG:
     case Level::INFO:
         _lv = Level::TOP;
+        break;
+    case Level::WIFI:
+        // 3쪽(WPS)에서 누르면 WPS 시작, 다른 쪽은 돌아간다 (2026-12-03)
+        if (_page == 2) { Net::startWps(); _snd.play(Snd::COMMIT); }
+        else _lv = Level::TOP;
         break;
     case Level::MSG:
         if (_msgWait) _lv = _msgNext;
@@ -1947,7 +2044,8 @@ void Ui::menuSteps(const int8_t* dirs, const uint32_t* gaps, uint8_t n, uint32_t
             if (t < 0 || t >= (_log.count() ? _log.count() : 1)) { bumped = true; break; }
             _page = (uint8_t)t; changed = true; break;
         }
-        case Level::INFO: {
+        case Level::INFO:
+        case Level::WIFI: {
             int t = _page + d;
             if (t < 0 || t > 2) { bumped = true; break; }
             _page = (uint8_t)t; changed = true; break;
@@ -2149,6 +2247,24 @@ void Ui::drawMenu() {
             strcpy(l1, _model == Model::W50 ? "MODEL 50W" : "MODEL 300W");
         }
         break;
+    case Level::WIFI: {
+        Net::Info n = Net::info();
+        if (_page == 0) {
+            const char* st = n.state == Net::State::CONNECTED ? "WIFI OK" : n.state == Net::State::CONNECTING ? "WIFI NO LINK"
+                           : n.state == Net::State::WPS ? "WIFI WPS" : "WIFI NOT SET";
+            if (n.state == Net::State::CONNECTED) snprintf(l0, sizeof(l0), "%-10s%4ddB", st, n.rssi);
+            else snprintf(l0, sizeof(l0), "%s", st);
+            snprintf(l1, sizeof(l1), "%.16s", n.state == Net::State::CONNECTED ? n.ip : n.ssid);
+        } else if (_page == 1) {
+            header(l0, "TELEGRAM", 2, 3);
+            if (n.otaRunning) snprintf(l1, sizeof(l1), "UPDATE %u%%", (unsigned)n.otaPct);
+            else strcpy(l1, !n.botSet ? "BOT NOT SET" : (n.botOk ? "BOT OK" : "BOT NO REPLY"));
+        } else {
+            header(l0, "WPS", 3, 3);
+            strcpy(l1, n.state == Net::State::WPS ? "PRESS ROUTER WPS" : "PRESS TO START");
+        }
+        break;
+    }
     case Level::MSG:
         strcpy(l0, _msg0);
         strcpy(l1, _msg1);

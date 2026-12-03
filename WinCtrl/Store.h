@@ -19,6 +19,9 @@ namespace Store {
     // 마지막으로 고른 조작 항목 (스펙 7절, 8절). 없으면 dflt
     uint8_t  loadUiItem(uint8_t dflt);
     bool     saveUiItem(uint8_t item);
+    // 텔레그램 봇 토큰과 주인 chat id (2026-12-03). 없으면 빈 글, 0
+    void     loadBot(char* token, size_t n, int64_t& owner);
+    bool     saveBot(const char* token, int64_t owner);
 
     // 30초 원본 (2026-12-03): 빈 플래시 영역(spiffs, 약 3.3MB)에 LittleFS 파일로 30일분. 플래시에만 둔다.
     // 플래시 수명을 위해 메모리에 20건(10분)을 모았다가 한 번에 쓴다. 전원이 꺼지면 아직 안 쓴 것(최대 10분)은 잃는다.

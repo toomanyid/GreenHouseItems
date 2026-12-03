@@ -6,7 +6,7 @@
 namespace Dbg {
 
 static volatile uint8_t s_level = BASIC;   // 켤 때는 늘 1 (저장하지 않음)
-static char    s_line[40];
+static char    s_line[160];   // wifi 이름 비밀번호, tg token 이 들어갈 만큼 (2026-12-03)
 static uint8_t s_len = 0;
 
 uint8_t level() { return s_level; }
@@ -18,7 +18,7 @@ static const char* levelName(uint8_t l) {
 static void help() {
     Serial.printf("[dbg] level %u (%s). commands: d1 basic, d2 action, d3 detail, d? help\n",
                   (unsigned)s_level, levelName(s_level));
-    Serial.println("[dbg] time | time YYYY-MM-DD HH:MM[:SS] | raw [hours, default 1]");
+    Serial.println("[dbg] time | time YYYY-MM-DD HH:MM[:SS] | raw [hours, default 1] | wifi [NAME PASSWORD | forget] | wps | tg [token T | chat ID]");
 }
 
 bool command(const char* line) {
@@ -37,7 +37,7 @@ bool command(const char* line) {
         Serial.printf("[dbg] level %u (%s)\n", (unsigned)s_level, levelName(s_level));
         return true;
     }
-    Serial.printf("[dbg] unknown command '%s'. d1 d2 d3 d? time raw\n", c);
+    Serial.printf("[dbg] unknown command '%s'. d1 d2 d3 d? time raw wifi wps tg\n", c);
     return false;
 }
 

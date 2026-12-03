@@ -69,6 +69,17 @@ bool saveUiItem(uint8_t item) {
     return s_prefs.putUChar("uiitem", item) == 1;
 }
 
+void loadBot(char* token, size_t n, int64_t& owner) {
+    size_t k = s_prefs.getString("tgtok", token, n);
+    if (k == 0) token[0] = 0;
+    owner = s_prefs.getLong64("tgchat", 0);
+}
+
+bool saveBot(const char* token, int64_t owner) {
+    bool ok = s_prefs.putString("tgtok", token) == strlen(token) || !token[0];
+    return s_prefs.putLong64("tgchat", owner) == sizeof(int64_t) && ok;
+}
+
 uint16_t bumpBootCount() {
     uint16_t n = (uint16_t)(s_prefs.getUShort("boot", 0) + 1);
     s_prefs.putUShort("boot", n);

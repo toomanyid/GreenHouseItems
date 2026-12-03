@@ -29,7 +29,9 @@ struct HardwareSerial {
 };
 static HardwareSerial Serial;
 inline void* ps_malloc(size_t n) { return malloc(n); }
-struct EspClass { uint32_t getFreePsram() { return 0; } uint32_t getPsramSize() { return 0; } };
+struct EspClass { uint32_t getFreePsram() { return 0; } uint32_t getPsramSize() { return 0; } void restart() {} };
+#define RTC_NOINIT_ATTR
+inline void vTaskDelay(uint32_t) {}
 static EspClass ESP;
 inline void pinMode(uint8_t, uint8_t) {}
 inline void digitalWrite(uint8_t, uint8_t) {}
