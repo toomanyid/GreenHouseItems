@@ -1,11 +1,11 @@
-// 화면 글자, 에러 저장, 센서 판정, 온도제어, Dispatcher를 PC에서 시험한다.
+// 화면 글자, 에러 저장, 센서 판정, 온도 센서 변환, Dispatcher(온도제어 연결 포함)를 PC에서 시험한다.
 #include <cstring>
 #include <cmath>
 #include "../minitest.h"
 #include "../../io_Format.h"
 #include "../../ErrorLog.h"
 #include "../../ctl_Safety.h"
-#include "../../app_TempControl.h"
+#include "../../app_TempConv.h"
 #include "../../app_Dispatcher.h"
 #include "../../dev_Sim.h"
 #include "../../Settings.h"
@@ -214,268 +214,15 @@ static void test_sensor_filter() {
 }
 
 // ------------------------------------------------------------
-static void test_temp_control() {
+static void test_temp_conv() {
     TempSettings ts;
     SettingsRules::defaultsTemp(ts);
-    CHECK(TempControl::toTemp(4000, ts) == 0);
-    CHECK(TempControl::toTemp(20000, ts) == 500);
-    CHECK(TempControl::toTemp(12000, ts) == 250);
-    ts.aheadMin = 0;                                        // 예측 = 현재
-
-    TempControl tc;
-    tc.setSettings(ts);
-    tc.begin(0);
-    TempControl::WinView v[2];
-    for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 0; v[i].limit = 18000; }
-    Job jobs[2];
-    uint32_t t = 0;
-    uint8_t n = 0;
-    for (; t < 60000; t += 1000) n = tc.tick(t, true, 300, false, v, jobs);
-    n = tc.tick(t, true, 300, false, v, jobs);
-    CHECK(n == 2);
-    CHECK(jobs[0].type == JobType::MOVE && jobs[0].target == 1500 && jobs[0].source == JobSource::TEMP_CONTROL);
-    // 효과를 기다리는 동안(온도가 그대로) 같은 쪽으로 더 움직이지 않는다 (2026-11-28)
-    v[0].pos = v[1].pos = 1500;
-    t += 60000;
-    CHECK(tc.tick(t, true, 300, false, v, jobs) == 0);
-    CHECK(tc.settling());
-    // 10분이 지나도 효과가 없으면 다시 움직이고, 같은 방향이 이어지면 커진다: 5.0 → 7.5
-    t += TEMP_EFFECT_WAIT_MS;
-    n = tc.tick(t, true, 300, false, v, jobs);
-    CHECK(n == 2 && jobs[0].target == 2250);
-    // 메뉴 중에는 멈춤, 나오면 처음 크기
-    v[0].pos = v[1].pos = 2250;
-    t += 60000;
-    CHECK(tc.tick(t, true, 300, true, v, jobs) == 0);
-    t += 1000;
-    CHECK(tc.tick(t, true, 300, false, v, jobs) == 0);
-    t += 60000;
-    n = tc.tick(t, true, 300, false, v, jobs);
-    CHECK(n == 2 && jobs[0].target == 2750);
-    // 낮으면 닫는 쪽: home 아래로는 가지 않는다
-    v[0].home = v[1].home = 2000;
-    v[0].pos = v[1].pos = 2250;
-    t += 60000;
-    n = tc.tick(t, true, 260, false, v, jobs);
-    CHECK(n == 2 && jobs[0].type == JobType::MOVE && jobs[0].target == 2000);
-    // home에서 한 번 더 낮으면 CLOSE (닫은 효과를 기다린 뒤)
-    v[0].pos = v[1].pos = 2000;
-    t += TEMP_EFFECT_WAIT_MS;
-    n = tc.tick(t, true, 260, false, v, jobs);
-    CHECK(n == 2 && jobs[0].type == JobType::CLOSE);
-    v[0].home = v[1].home = 0;
-    // home = bottom인 창도 같다
-    v[0].pos = v[1].pos = 0;
-    t += 60000;
-    n = tc.tick(t, true, 260, false, v, jobs);
-    CHECK(n == 2 && jobs[0].type == JobType::CLOSE);
-    // CLOSE에서는 불감대 안으로 들어오면 home으로
-    v[0].posState = v[1].posState = PosState::CLOSED;
-    t += 60000;
-    n = tc.tick(t, true, 276, false, v, jobs);
-    CHECK(n == 2 && jobs[0].type == JobType::MOVE && jobs[0].target == 0);
-    // 고장 창에는 넣지 않는다
-    v[1].eligible = false;
-    t += 60000;
-    n = tc.tick(t, true, 276, false, v, jobs);
-    CHECK(n == 1 && jobs[0].window == 0);
-    // 설정 온도를 바꾸면 주기를 기다리지 않고 바로 판단한다
-    v[1].eligible = true;
-    v[0].posState = v[1].posState = PosState::VALID;
-    v[0].pos = v[1].pos = 1000;
-    t += 60000;
-    tc.tick(t, true, 276, false, v, jobs);                   // 방금 판단함
-    t += 1000;
-    CHECK(tc.tick(t, true, 276, false, v, jobs) == 0);       // 주기 전: 판단 없음
-    ts.setT = 260;
-    tc.setSettings(ts);
-    tc.decideNow();
-    t += 1000;
-    n = tc.tick(t, true, 276, false, v, jobs);
-    CHECK(n == 2 && jobs[0].type == JobType::MOVE && jobs[0].target > 1000);
-    t += 1000;
-    CHECK(tc.tick(t, true, 276, false, v, jobs) == 0);       // 한 번만
-    // 멈춤 중에 바꾸면 풀린 뒤 첫 tick에서
-    tc.decideNow();
-    t += 1000;
-    CHECK(tc.tick(t, true, 276, true, v, jobs) == 0);
-    t += 1000;
-    CHECK(tc.tick(t, true, 276, false, v, jobs) == 2);
-}
-
-// ------------------------------------------------------------
-//  온도 흐름 역전과 반응 시간으로 판단 주기 줄이기 (2026-11-28)
-// ------------------------------------------------------------
-// 하우스 모형: 해가 데우고(분당 heat), 창을 연 만큼 delay 뒤부터 식는다. 창은 잡을 받으면 바로 그 자리로
-struct House {
-    TempControl tc;
-    TempSettings t;
-    TempControl::WinView v[2];
-    double temp = 280;            // 0.1도
-    double heat = 6;              // 분당 0.1도 단위
-    double cool = 0.002;          // 1cs 열림당 분당 식는 양 (5초 열면 분당 1.0도)
-    uint32_t delayMs = 90000;
-    uint32_t now = 0;
-    cs_t hist[4000] = {};         // 10ms마다가 아니라 1초마다 위치 기록
-    uint32_t jobs = 0, lastJobMs = 0;
-    House() {
-        SettingsRules::defaultsTemp(t);
-        t.sensorAuto = true; t.setT = 280; t.deadband = 5; t.periodS = 300; t.aheadMin = 0; t.slopeMin = 2;
-        tc.setSettings(t);
-        tc.begin(0);
-        for (int i = 0; i < 2; i++) {
-            v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 1000; v[i].limit = 15000;
-        }
-    }
-    void run(uint32_t ms) {
-        for (uint32_t e = 0; e < ms; e += 1000) {
-            uint32_t sec = now / 1000;
-            hist[sec % 4000] = v[0].pos;
-            uint32_t back = delayMs / 1000;
-            cs_t felt = sec >= back ? hist[(sec - back) % 4000] : 1000;
-            temp += (heat - cool * (felt - 1000) * 10) / 60.0;
-            Job j[2];
-            uint8_t n = tc.tick(now, true, (int16_t)(temp + 0.5), false, v, j);
-            for (uint8_t k = 0; k < n; k++) {
-                TempControl::WinView& w = v[j[k].window];
-                if (j[k].type == JobType::CLOSE) { w.pos = 0; w.posState = PosState::CLOSED; }
-                else { w.pos = j[k].target; w.posState = PosState::VALID; }
-            }
-            if (n) { jobs++; lastJobMs = now; }
-            now += 1000;
-        }
-    }
-};
-
-// 우리가 연 효과로 오르던 온도가 내려가기 시작하면: 더 열지 않고 주기를 다시 센다
-static void test_trend_hold_after_our_move() {
-    House h;
-    // 기울기가 분당 0.1도 아래로 완만해야 판단 주기가 설정값(300초) 그대로다 (2026-12-02)
-    h.temp = 286; h.heat = 0.6; h.cool = 0.0003;   // 천천히 더워지는 중, 5초 열면 분당 0.15도 식음
-    h.run(301000);                            // 300초에 첫 판단: 연다
-    CHECK(h.jobs == 1);
-    uint32_t moved = h.lastJobMs;
-    uint16_t rev0 = h.tc.reversalCount();
-    // 연 효과가 90초 뒤부터: 오르던 흐름이 내림으로
-    for (int i = 0; i < 400 && h.tc.reversalCount() == rev0; i++) h.run(1000);
-    CHECK(h.tc.reversalCount() == rev0 + 1);
-    CHECK(h.tc.lastReversalHeld());           // 우리 효과
-    CHECK(h.tc.trend() < 0);
-    CHECK(h.tc.responseCount() == 1);
-    CHECK(h.tc.lastResponseS() >= 90 && h.tc.lastResponseS() <= 300);
-    uint32_t revAt = h.now;
-    CHECK(h.jobs == 1);                        // 역전 때 더 움직이지 않음
-    // 다음 판단은 역전에서 주기만큼 뒤 (움직인 때부터 세지 않음)
-    h.run(299000 - 2000);
-    CHECK(h.lastJobMs == moved);
-    (void)revAt;
-}
-
-// 움직이지 않았는데 흐름이 거꾸로 바뀜(해가 남): 역전 자체로는 아무것도 하지 않고 주기대로 판단
-// (해, 구름은 따로 알아내지 않고 온도 변화로만 대응, 2026-12-02 결정)
-static void test_trend_outside_change_waits_period() {
-    House h;
-    h.t.periodS = 600; h.tc.setSettings(h.t);
-    h.temp = 290; h.heat = -0.8;              // 천천히 내려가 600초 판단 때는 불감대 안 (10분에 0.8도)
-    h.run(610000);                            // 600초 판단: 불감대 안이라 움직이지 않음
-    CHECK(h.jobs == 0);
-    CHECK(h.tc.trend() < 0);
-    h.heat = 0.8;                             // 해가 남: 오름 (분당 0.08도, 판단 주기가 줄지 않는 기울기)
-    uint16_t rev0 = h.tc.reversalCount();
-    h.run(589000);
-    CHECK(h.tc.reversalCount() == rev0 + 1);
-    CHECK(!h.tc.lastReversalHeld());
-    CHECK(h.jobs == 0);                       // 1200초 주기 전에는 움직이지 않음
-    h.run(2000);
-    CHECK(h.jobs == 1);                       // 주기에 판단
-}
-
-// 효과의 세기: 같은 크기로 열어도 환기가 세면(바람) 크게 잰다. 판단 주기는 설정값 그대로 (2026-11-28)
-static void test_gain_follows_wind() {
-    House calm, windy;
-    calm.temp = windy.temp = 290; calm.heat = windy.heat = 8;
-    windy.cool = calm.cool * 3; windy.delayMs = 40000;
-    calm.run(3 * 3600 * 1000);
-    windy.run(3 * 3600 * 1000);
-    CHECK(calm.tc.gainCount() >= 1 && windy.tc.gainCount() >= 1);
-    CHECK(calm.tc.gain() > 0 && windy.tc.gain() > calm.tc.gain());
-    CHECK(calm.tc.periodMs() == 300000 && windy.tc.periodMs() == 300000);   // 주기 줄이기는 꺼 둠
-
-    House none;                                              // 측정이 없으면 기존 단계 방식
-    CHECK(none.tc.gain() == 0 && none.tc.periodMs() == 300000);
-}
-
-// 효과가 오는 방향 보기 (2026-12-02): 움직이고 3분 뒤에도 기울기가 노린 쪽으로 꺾이지 않으면
-// 5분을 다 기다리지 않고 다시 움직인다. 꺾이고 있으면 5분까지 기다린다
-struct EffectRig {
-    TempControl tc;
-    TempSettings ts;
-    TempControl::WinView v[2];
-    Job jobs[2];
-    uint32_t t = 0, moved = 0, again = 0;
-    int16_t atMove = 0;                    // 처음 움직일 때의 온도
-    EffectRig() {
-        SettingsRules::defaultsTemp(ts);
-        ts.aheadMin = 0; ts.periodS = 60; ts.slopeMin = 3;   // 설정 28.0 ± 0.5
-        tc.setSettings(ts);
-        tc.begin(0);
-        for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 0; v[i].limit = 18000; }
-    }
-    // 움직이기 전에는 pre(분), 첫 움직임 뒤에는 움직일 때 온도 + post(움직인 뒤 분)로 온도(0.1도)를 준다.
-    // 첫 움직임과 그다음 움직임 시각을 잰다
-    template <class F, class G> void run(uint32_t untilMs, F pre, G post) {
-        for (; t <= untilMs; t += 1000) {
-            int16_t T = moved ? (int16_t)(atMove + post((t - moved) / 1000.0 / 60.0)) : pre(t / 1000.0 / 60.0);
-            uint8_t n = tc.tick(t, true, T, false, v, jobs);
-            if (!n) continue;
-            for (uint8_t k = 0; k < n; k++) v[jobs[k].window].pos = jobs[k].target;
-            if (!moved) { moved = t; atMove = T; } else if (!again) again = t;
-        }
-    }
-};
-
-static void test_effect_direction() {
-    auto rising = [](double m) { return (int16_t)lround(270 + 5 * m); };   // 27.0도에서 분당 0.5도 오름
-
-    // 효과가 없음(30.0도에 그대로): 3분 뒤 판단에서 다시 연다
-    EffectRig flat;
-    flat.run(900000, [](double) { return (int16_t)300; }, [](double) { return (int16_t)0; });
-    CHECK(flat.moved > 0 && flat.again > 0);
-    CHECK(flat.again - flat.moved >= TEMP_EFFECT_CHECK_MS && flat.again - flat.moved < TEMP_EFFECT_CHECK_MS + 61000);
-
-    // 효과가 오는 중: 오르던 기울기가 움직인 뒤 분당 0.05도씩 꺾임 (아직 불감대 위). 5분까지 기다린다
-    EffectRig coming;
-    coming.run(900000, rising, [](double m) { return (int16_t)lround(5 * m - 0.25 * m * m); });
-    CHECK(coming.moved > 0);
-    CHECK(coming.again > 0 && coming.again - coming.moved >= TEMP_EFFECT_WAIT_MS);
-
-    // 나빠지는 중: 움직인 뒤 더 빨리 오름. 기울기가 급하니(분당 0.5도 넘음) 2분 뒤, 30초 주기 판단에서 다시 연다
-    EffectRig worse;
-    worse.run(900000, rising, [](double m) { return (int16_t)lround(5 * m + 0.5 * m * m); });
-    CHECK(worse.moved > 0);
-    CHECK(worse.again - worse.moved >= TEMP_FAST_CHECK_MS && worse.again - worse.moved < TEMP_FAST_CHECK_MS + 31000);
-}
-
-// 기울기가 급할수록 판단 주기가 직선으로 줄어든다: 분당 0.1도까지 60초, 0.3도부터 30초 (2026-12-02)
-static void test_decision_by_slope() {
-    const int rates[] = {0, 5, 20, 40};                     // 분당 0.01도 단위
-    for (int rate : rates) {
-        TempSettings ts;
-        SettingsRules::defaultsTemp(ts);
-        ts.periodS = 60; ts.slopeMin = 3; ts.setT = 200; ts.deadband = 500;   // 불감대가 넓어 움직이지 않음
-        TempControl tc;
-        tc.setSettings(ts);
-        tc.begin(0);
-        TempControl::WinView v[2] = {};
-        Job jobs[2];
-        for (uint32_t t = 0; t <= 300000; t += 1000)
-            tc.tick(t, true, (int16_t)lround(200 + rate * (t / 60000.0) / 10.0), false, v, jobs);
-        uint32_t d = tc.decisionMs();
-        if (rate <= 5) CHECK(d == 60000);
-        else if (rate >= 40) CHECK(d == 30000);
-        else CHECK(d >= 43000 && d <= 47000);                 // 0.2도: 가운데 45초
-    }
-    CHECK(TempControl().effectCheckMs() == TEMP_EFFECT_CHECK_MS);   // 기울기 0이면 3분
+    CHECK(TempConv::toTemp(4000, ts) == 0);
+    CHECK(TempConv::toTemp(20000, ts) == 500);
+    CHECK(TempConv::toTemp(12000, ts) == 250);
+    ts.offset = -7;
+    CHECK(TempConv::toTemp(12000, ts) == 243);
+    CHECK(TempConv::toTemp(100000, ts) == 1500);
 }
 
 // ------------------------------------------------------------
@@ -503,10 +250,12 @@ struct DSim {
     uint32_t now = 0;
     int32_t estopMv = 24000;
     int32_t tempUa = 0;
+    uint32_t clockS = 0;          // 0 = 시계 없음
     bool relayStuck = false;
     void step() {
         ControlInputs in = {};
         in.now = now;
+        in.clockS = clockS ? clockS + now / 1000 : 0;
         for (int i = 0; i < 2; i++) {
             in.currentMa[i] = p[i].current(out.dir[i], out.duty[i]);
             in.sensor[i] = p[i].u < p[i].sensorAt ? SensorState::PRESENT : SensorState::ABSENT;
@@ -659,6 +408,47 @@ static void test_dispatcher_temp_lost() {
     s.run(100);
     s.d.fillStatus(status);
     CHECK(status.temp.valid);
+}
+
+// 온도제어(하우스 모형)의 10초 기록: 시각, 설정, 창, 수동 표시. 설정을 바꾸면 1분을 기다리지 않고 판단 (2026-12-04)
+static void test_dispatcher_temp_records() {
+    DSim s;
+    Settings st = baseSettings();
+    s.tempUa = 12000;                                         // 25.0도
+    s.clockS = Clock::toSeconds({ 2026, 12, 4, 12, 0, 0 });
+    s.d.begin(Model::W50, st, 0);
+    s.run(2100);
+    TempRec r;
+    while (s.d.takeTempRec(r)) {}
+    s.run(10000);
+    CHECK(s.d.takeTempRec(r));
+    CHECK(!s.d.takeTempRec(r));                               // 한 번만
+    CHECK(r.time >= s.clockS && r.time < s.clockS + 20);
+    CHECK(fabsf(r.Tm - 25.0f) < 0.01f && r.setT == st.temp.setT);
+    CHECK((r.flags & 1) && (r.flags & 32) && !(r.flags & 64));    // 돌아감, RTC, 아직 판단 안 함
+    CHECK((r.mode >> 4) == TEMP_REC_VERSION && (r.mode & 3) == 0);
+    CHECK((r.win[0] & 1) && ((r.win[0] >> 1) & 3) == (uint8_t)PosState::UNKNOWN);
+
+    // 10초마다 한 건, 1분이 지나면 판단 (flags 64)
+    unsigned n = 0, decided = 0;
+    for (int k = 0; k < 7; k++) { s.run(10000); while (s.d.takeTempRec(r)) { n++; if (r.flags & 64) decided++; } }
+    CHECK(n == 7 && decided == 1);
+
+    // 설정을 바꾸면 다음 10초 단계에서 바로 판단
+    Settings st2 = st;
+    st2.temp.setT = 200;
+    s.d.settingsChanged(st2, 0, 0);
+    s.run(10000);
+    CHECK(s.d.takeTempRec(r) && (r.flags & 64) && r.setT == 200);
+
+    // 수동이면 멈춤 표시
+    Alert man = { AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
+    s.d.alert(man, s.now);
+    s.run(10000);
+    CHECK(s.d.takeTempRec(r) && (r.flags & 128) && (r.mode & 1));
+    Status status;
+    s.d.fillStatus(status);
+    CHECK(status.temp.paused && status.temp.nextS == 0);
 }
 
 // 위치 동기 잡(양쪽), LINK, 수동과 자동 (스펙 7절, 9절)
@@ -886,7 +676,7 @@ static void test_clock() {
 static void test_stats() {
     Stats st;
     StatSample x = {};
-    x.active = true; x.setT = 280; x.deadband = 5; x.pos1 = 120; x.pos2 = -1; x.gain = 640;
+    x.active = true; x.setT = 280; x.deadband = 5; x.pos1 = 120; x.pos2 = -1;
     // 300초는 +0.3도(불감대 안), 300초는 -1.0도(밖)
     for (int i = 0; i < 300; i++) { x.temp = 283; x.moving = i < 10; x.moveStart = i == 0; st.second(x); }
     for (int i = 0; i < 300; i++) { x.temp = 270; x.moving = false; x.moveStart = false; st.second(x); }
@@ -914,13 +704,13 @@ static void test_stats() {
     char l0[21], l1[21];
     StatRolling rr = {};
     rr.n = 600; rr.rmsC = 42; rr.inBand = 87; rr.maxOver = 12; rr.maxUnder = -8; rr.moves = 3;
-    Fmt::devLines(l0, l1, true, 9, 5, rr, 640, true);
+    Fmt::devLines(l0, l1, true, 9, 5, rr, 234, 1 | 4);
     CHECK(eq(l0, "09:05 E0.42 B 87 M 3"));
-    CHECK(eq(l1, "+1.2 -0.8 G640  WAIT"));
+    CHECK(eq(l1, "+1.2 -0.8 U23.4 1W  "));
     StatRolling e = {};
-    Fmt::devLines(l0, l1, false, 0, 0, e, 0, false);
+    Fmt::devLines(l0, l1, false, 0, 0, e, 0, 1 | 2);
     CHECK(eq(l0, "--:-- E-.-- B--- M 0"));
-    CHECK(eq(l1, " -    -   G---      "));
+    CHECK(eq(l1, " -    -   U 0.0 FB  "));
     CHECK(strlen(l0) == 20 && strlen(l1) == 20);
 }
 
@@ -994,10 +784,6 @@ static void test_auto_state() {
     CHECK(Fmt::moveRemainS(w, 10000, 8000) == -2);
     w.state = WinState::CALIBRATING;
     CHECK(Fmt::moveRemainS(w, 10000, 8000) == -1);
-    CHECK(std::strcmp(Fmt::autoState(286, 280, 5), "OP") == 0);
-    CHECK(std::strcmp(Fmt::autoState(285, 280, 5), "HD") == 0);    // 경계는 그대로
-    CHECK(std::strcmp(Fmt::autoState(275, 280, 5), "HD") == 0);
-    CHECK(std::strcmp(Fmt::autoState(274, 280, 5), "CL") == 0);
     char b[4] = {};
     Fmt::waitSecs3(b, 8);    CHECK(std::memcmp(b, "  8", 3) == 0);
     Fmt::waitSecs3(b, 45);   CHECK(std::memcmp(b, " 45", 3) == 0);
@@ -1018,15 +804,11 @@ int main() {
     RUN(test_format_big);
     RUN(test_error_log);
     RUN(test_sensor_filter);
-    RUN(test_temp_control);
-    RUN(test_trend_hold_after_our_move);
-    RUN(test_trend_outside_change_waits_period);
-    RUN(test_gain_follows_wind);
-    RUN(test_effect_direction);
-    RUN(test_decision_by_slope);
+    RUN(test_temp_conv);
     RUN(test_dispatcher_boot_and_move);
     RUN(test_dispatcher_estop_and_relay);
     RUN(test_dispatcher_temp_lost);
+    RUN(test_dispatcher_temp_records);
     RUN(test_dispatcher_sync_and_modes);
     RUN(test_uisim_plant);
     return finish();

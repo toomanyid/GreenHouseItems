@@ -1,6 +1,8 @@
-// 하우스 모형 온도제어(새 사양, 1차)의 PC 시험: 해 고도, 추정기, 제어기
+// 하우스 모형 온도제어의 PC 시험: 해 고도, 추정기, 제어기, 10초 기록과 다시 돌리기
 #include "../minitest.h"
 #include <cmath>
+#include <vector>
+#include <cstring>
 #include "Sun.h"
 #include "Clock.h"
 #include "app_TempEstimator.h"
@@ -120,25 +122,76 @@ static void test_no_clock_fallback() {
     CHECK(g.r.last().fallback);
 }
 
-// 30초 원본에 남기는 정수 값과 월별 평년값
-static void test_snap_and_climate() {
+// 10초 기록(TempRec)과 월별 평년값
+static void test_record_and_climate() {
     float b0, g0;
     TempClimate::normal(1, b0, g0);
     CHECK(b0 < 0 && g0 > 3);
     TempClimate::normal(13, b0, g0);                           // 잘못된 달은 4월
     CHECK(b0 > 12 && b0 < 13);
     Rig g(25);
-    CHECK((g.r.snap().flags & 1) == 0);                        // 아직 돌지 않음
+    TempRec m;
+    CHECK(!g.r.takeRec(m));                                    // 아직 돌지 않음
     g.run(at(2026, 4, 20, 23, 0), 120, 20);
-    TempRegulator::Snap m = g.r.snap();
+    CHECK(g.r.takeRec(m));
     CHECK(m.flags & 1);
     CHECK(m.flags & 8);                                        // 밤
-    CHECK(m.b == 200 && m.alpha == 0);   // b 처음 값 0.02 × 10000                         // 밤에는 α = 0, b는 처음 값 그대로
+    CHECK(m.flags & 32);                                       // 시계 있음
+    CHECK(m.b == 200 && m.alpha == 0);                         // 밤에는 α = 0, b는 처음 값(0.02 × 10000) 그대로
     CHECK(m.uCmd == 0);
+    CHECK(m.dtMs == 10000 && fabsf(m.Tm - 20.0f) < 1e-4f);
+    CHECK(m.time == at(2026, 4, 20, 23, 0) + m.ms / 1000);
+}
+
+// 기록만으로 다시 돌리면 같은 판단이 나온다 (test/sim/replay_raw.cpp가 하는 일)
+static void test_replay_same() {
+    Rig g(24);
+    uint32_t clk0 = at(2026, 4, 20, 9, 0);
+    std::vector<TempRec> recs;
+    // 3시간: 해가 오르며 더워지다가 구름(급히 식음), 중간에 설정 바꿈
+    for (uint32_t s = 0; s < 3 * 3600; s++, g.now += 1000) {
+        float T = 22.0f + s / 900.0f;
+        if (s > 5400 && s < 5700) T -= (s - 5400) / 120.0f;
+        if (s == 7200) g.r.setSetpoint(260), g.r.decideNow();
+        Job j[2];
+        uint8_t k = g.r.tick(g.now, clk0 + g.now / 1000, true, (int16_t)lroundf(T * 10), s > 9000 && s < 9300, g.v, j);
+        for (uint8_t q = 0; q < k; q++) {
+            auto& w = g.v[j[q].window];
+            if (j[q].type == JobType::CLOSE) { w.pos = 0; w.posState = PosState::CLOSED; }
+            else { w.pos = j[q].target; w.posState = PosState::VALID; }
+        }
+        TempRec r;
+        if (g.r.takeRec(r)) recs.push_back(r);
+    }
+    CHECK(recs.size() >= 1070 && recs.size() <= 1080);
+    unsigned decided = 0, moved = 0;
+    for (auto& r : recs) { if (r.flags & 64) decided++; if ((r.win[0] | r.win[1]) & 24) moved++; }
+    CHECK(decided > 150 && moved > 5);
+
+    TempRegulator p;
+    p.setSetpoint(recs[0].setT);
+    p.begin(TmParams(), TrParams(), 15, 5);
+    int16_t set = recs[0].setT;
+    bool same = true;
+    for (auto& r : recs) {
+        if (r.setT != set) { set = r.setT; p.setSetpoint(set); p.decideNow(); }
+        TempRegulator::WinView v[2];
+        for (int i = 0; i < 2; i++) {
+            v[i].eligible = r.win[i] & 1;
+            v[i].posState = (PosState)((r.win[i] >> 1) & 3);
+            v[i].pos = r.pos[i]; v[i].home = r.home[i]; v[i].limit = r.limit[i];
+        }
+        Job j[2];
+        p.step10(r.ms, r.dtMs, (r.flags & 32) ? r.time : 0, r.Tm, r.uAvg, (r.flags & 128) != 0, v, j);
+        TempRec q;
+        if (!p.takeRec(q) || std::memcmp(&q, &r, sizeof(TempRec)) != 0) { same = false; break; }
+    }
+    CHECK(same);
 }
 
 int main() {
-    RUN(test_snap_and_climate);
+    RUN(test_record_and_climate);
+    RUN(test_replay_same);
     RUN(test_sun);
     RUN(test_estimator_finds_b);
     RUN(test_night_closes);

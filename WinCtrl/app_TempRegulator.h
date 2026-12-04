@@ -5,7 +5,7 @@
 
 // ============================================================
 //  3층: 하우스 모형 온도제어의 제어기 (2026-12-03, 새 온도제어 사양 3, 5절)
-//  1차: 시뮬레이터(test/sim/house_model.cpp)로 검증하는 단계. 아직 펌웨어에서 부르지 않는다.
+//  2026-12-04부터 펌웨어의 온도제어다 (Dispatcher, 제어 태스크). 옛 app_TempControl은 지웠다 (사용자 결정).
 //  온도제어 모형 쪽만 float를 쓴다 (2026-12-03 사용자 결정).
 //
 //  - 측정: 짧은 가운데값(3개) → 10초 평균 → 추정기
@@ -16,10 +16,41 @@
 //  - 창 두 대: u = 두 창 평균 개도. b̂가 크면(센 바람) 한 창부터 연다 (2026-12-03 사용자 결정)
 //  - 저온 경보는 두지 않는다 (2026-12-03 사용자 결정: 아침에 데워지는 동안 매일 뜸). 열 부족량 누적만 남긴다
 //  - 추정기가 이상하거나 시계가 없으면 단순 규칙(설정+2℃에서 열고 설정에서 닫기)
+//  - 10초마다(추정기가 도는 때) 기록 한 건(TempRec)을 만든다. 그 입력만으로 PC에서 같은 판단을
+//    다시 돌릴 수 있다 (step10, test/sim/replay_raw.cpp). 3일치를 플래시에 둔다 (2026-12-04 사용자 결정)
 // ============================================================
 
+// 10초 기록 한 건 (64바이트, 플래시). 앞쪽은 판단의 입력 그대로, 뒤쪽은 판단 결과.
+// Tm, uAvg는 추정기에 들어간 값 그대로 남기려고 float로 둔다 (온도제어 모형 쪽 float 예외)
+#pragma pack(push, 1)
+struct TempRec {
+    uint32_t time;           // RTC 초 (2000-01-01부터). 시계가 없으면 켠 뒤 초 | 0x80000000
+    uint32_t ms;             // millis()
+    float    Tm;             // 10초 평균 온도 (가운데값 거른 뒤, ℃) = 추정기 입력
+    float    uAvg;           // 10초 평균 두 창 개도 (0~1) = 추정기 입력
+    uint16_t dtMs;           // 지난 10초 단계부터 지난 ms (추정기의 dt, 65535에서 멈춤)
+    int16_t  setT;           // 설정 (0.1℃)
+    int32_t  pos[2];         // 창 위치 (cs)
+    int32_t  home[2];        // home (cs)
+    int32_t  limit[2];       // 상한 (cs)
+    uint8_t  win[2];         // 비트 0 제어 대상, 1~2 PosState, 3 이번에 MOVE, 4 이번에 CLOSE
+    int16_t  alpha;          // α̂ × 1000 (이번 추정 뒤)
+    uint16_t b;              // b̂ × 10000
+    uint16_t sigmaB;         // σb × 10000
+    int16_t  beta;           // β̂ × 100 (℃)
+    int16_t  d;              // d̂ × 10000 (℃/분)
+    int16_t  innov;          // 이번 추정의 예측 오차 (측정 − 예측) × 1000 (℃). 모형이 맞으면 0 근처
+    int16_t  q;              // 마지막 판단의 Q* × 1000 (℃/분)
+    uint16_t uCmd;           // 마지막 판단의 개도 × 1000
+    uint8_t  flags;          // 1 돌아감, 2 단순 규칙, 4 한 창, 8 밤, 16 긴급 닫기, 32 RTC, 64 이번에 판단, 128 멈춤
+    uint8_t  mode;           // 비트 0 수동, 1 메뉴 (Dispatcher가 채움), 4~7 기록 모양 번호
+};
+#pragma pack(pop)
+const uint8_t TEMP_REC_VERSION = 1;
+const uint32_t TEMP_REC_UPTIME = 0x80000000u;
+
 struct TrParams {
-    float setMargin = 1.0f;          // 실제 목표 = 설정 + 이만큼 (낮은 것이 더 나빠서, 구름에 대비)
+    float setMargin = 0.0f;          // 실제 목표 = 설정 + 이만큼 (사양 1.0, 2026-12-04 사용자 결정으로 0: 설정 그대로)
     float Kp = 0.2f;                 // /분
     float Ki = 0.02f;                // /분²
     float asym = 2.5f;               // 추울 때 Kp, Ki 배수
@@ -58,29 +89,30 @@ public:
         bool  oneWin, fallback, emergency, night;
     };
 
-    // 정수로 바꾼 지금 값 (30초 원본 기록용). float를 이 파일 밖으로 내보내지 않는다
-    struct Snap {
-        int16_t  alpha;      // × 1000
-        uint16_t b, sigmaB;  // × 10000 (2026-12-04, b가 0.02 근처라)
-        int16_t  beta;       // × 100
-        int16_t  d;          // × 10000
-        int16_t  q;          // × 1000
-        uint16_t uCmd;       // 0.1%
-        uint8_t  flags;      // 비트 0 돌아감, 1 단순 규칙, 2 한 창, 3 밤, 4 긴급 닫기
-    };
-
     void begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma);
-    void setSetpoint(int16_t setT10) { _set = setT10 / 10.0f; }
+    void setSetpoint(int16_t setT10) { _set = setT10 / 10.0f; _setT10 = setT10; }
     void setGamma(float g) { _est.setGamma(g); }
+    // 다음 10초 단계에서 1분을 기다리지 않고 판단한다 (설정 온도를 바꿀 때)
+    void decideNow() { _decideNow = true; }
     // 매 주기 (펌웨어 10ms, 시뮬레이터 1초). clockS = RTC 초 (0 = 시계 없음)
     uint8_t tick(uint32_t now, uint32_t clockS, bool valid, int16_t temp, bool paused,
                  const WinView v[2], Job jobs[2]);
+    // 10초 단계 하나 (tick이 부른다). 기록을 다시 돌릴 때는 TempRec의 값으로 바로 부른다
+    // dtMs: 지난 단계부터 지난 시간 (센서가 끊겼다 돌아오면 끊긴 동안은 빼고 잰다)
+    uint8_t step10(uint32_t now, uint32_t dtMs, uint32_t clockS, float Tm, float uAvg, bool paused,
+                   const WinView v[2], Job jobs[2]);
+    // 그달의 평년값 (시계를 처음 알거나 달이 바뀔 때). 아직 돌기 전이면 β 처음 값도 바꾼다
+    void  setClimate(float beta, float gamma);
+    // 이번 10초 단계의 기록. 새 것이 있으면 true (한 번만)
+    bool  takeRec(TempRec& r) { if (!_recNew) return false; r = _rec; _recNew = false; return true; }
+    // 화면용
+    uint16_t nextDecisionS(uint32_t now) const;
+    const TempRec& lastRec() const { return _rec; }
 
     const TempEstimator& est() const { return _est; }
     const Log& last() const { return _log; }
     bool  newLog() { bool n = _logged; _logged = false; return n; }
     float uNow() const { return _uNow; }
-    Snap  snap() const;
     float Q() const { return _log.Q; }
     float deficitToday() const { return _deficit; }     // 그날 열 부족량 누적 (℃/분 × 분)
 
@@ -88,12 +120,18 @@ private:
     float openingOf(const WinView& w) const;
     uint8_t decide(uint32_t now, uint32_t clockS, const WinView v[2], Job jobs[2], bool closeOnly);
     uint8_t makeJobs(float uT, bool closeHard, const WinView v[2], Job jobs[2]);
+    void    fillRec(uint32_t now, uint32_t clockS, float Tm, float uAvg, bool paused, bool decided,
+                    const WinView v[2], const Job* jobs, uint8_t n);
 
     TrParams _r;
     TmParams _ep;
     TempEstimator _est;
     bool  _started = false;
     float _set = 25;
+    int16_t _setT10 = 250;
+    bool  _decideNow = false;
+    TempRec _rec = {};
+    bool  _recNew = false;
     // 측정
     int16_t _raw[3] = {};
     uint8_t _rawN = 0;

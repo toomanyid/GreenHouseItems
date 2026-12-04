@@ -3,6 +3,8 @@
 #include "Sun.h"
 #include <math.h>
 
+static_assert(sizeof(TempRec) == 64, "TempRec은 64바이트");
+
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 void TempRegulator::begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma) {
@@ -12,6 +14,7 @@ void TempRegulator::begin(const TmParams& ep, const TrParams& rp, float beta0, f
     _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0;
     _integ = 0; _one = false; _fallback = false;
     _deficit = 0; _sunsetDay = 0xFFFFFFFF;
+    _decideNow = false; _recNew = false;
 }
 
 float TempRegulator::openingOf(const WinView& w) const {
@@ -36,11 +39,25 @@ uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t t
     if (now - _lastEstMs < _r.estMs) return 0;
 
     // --- 10초: 평균 → 추정기 ---
-    float dt = (now - _lastEstMs) / 60000.0f;
-    _lastEstMs = now;
-    _Tm = _sumT / _n;
+    float Tm = _sumT / _n;
     float uAvg = _sumU / _n;
     _sumT = _sumU = 0; _n = 0;
+    uint32_t dtMs = now - _lastEstMs;
+    _lastEstMs = now;
+    return step10(now, dtMs, clockS, Tm, uAvg, paused, v, jobs);
+}
+
+void TempRegulator::setClimate(float beta, float gamma) {
+    if (!_started) _est.begin(_ep, _set, beta, gamma);
+    else _est.setGamma(gamma);
+}
+
+uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, float Tm, float uAvg, bool paused,
+                              const WinView v[2], Job jobs[2]) {
+    _uNow = 0.5f * (openingOf(v[0]) + openingOf(v[1]));
+    if (dtMs > 65535) dtMs = 65535;                // 기록 칸 크기 (다시 돌릴 때와 같게)
+    float dt = dtMs / 60000.0f;
+    _Tm = Tm;
     float S = 0, hour = 12;
     if (clockS) {
         S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
@@ -57,18 +74,33 @@ uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t t
     for (uint8_t i = 7; i > 0; i--) _hist[i] = _hist[i - 1];
     _hist[0] = _Tm;
     if (_histN < 8) _histN++;
-    if (paused) { _lastCtlMs = now; return 0; }
 
-    // 긴급 닫기: 30초 동안 0.5℃ 넘게 떨어지면 닫는 쪽만 바로 판단
-    if (_histN > _r.emgSteps && _hist[0] - _hist[_r.emgSteps] <= -_r.emgDrop) {
-        uint8_t k = decide(now, clockS, v, jobs, true);
-        if (k) return k;
+    uint8_t n = 0;
+    bool decided = false;
+    if (paused) {
+        _lastCtlMs = now;
+    } else {
+        // 긴급 닫기: 30초 동안 0.5℃ 넘게 떨어지면 닫는 쪽만 바로 판단
+        if (_histN > _r.emgSteps && _hist[0] - _hist[_r.emgSteps] <= -_r.emgDrop) {
+            n = decide(now, clockS, v, jobs, true);
+            decided = true;
+        }
+        if (!n && (_decideNow || now - _lastCtlMs >= _r.ctlMs)) {
+            _decideNow = false;
+            _lastCtlMs = now;
+            n = decide(now, clockS, v, jobs, false);
+            decided = true;
+        }
     }
-    if (now - _lastCtlMs < _r.ctlMs) return 0;
-    float dtCtl = (now - _lastCtlMs) / 60000.0f;
-    _lastCtlMs = now;
-    (void)dtCtl;
-    return decide(now, clockS, v, jobs, false);
+    _rec.dtMs = (uint16_t)dtMs;
+    fillRec(now, clockS, Tm, uAvg, paused, decided, v, jobs, n);
+    return n;
+}
+
+uint16_t TempRegulator::nextDecisionS(uint32_t now) const {
+    uint32_t gone = now - _lastCtlMs;
+    if (!_started || gone >= _r.ctlMs) return 0;
+    return (uint16_t)((_r.ctlMs - gone + 999) / 1000);
 }
 
 uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2], Job jobs[2], bool closeOnly) {
@@ -211,16 +243,36 @@ uint8_t TempRegulator::makeJobs(float uT, bool closeHard, const WinView v[2], Jo
 static int16_t s16(float v) { return (int16_t)lroundf(clampf(v, -32767, 32767)); }
 static uint16_t u16(float v) { return (uint16_t)lroundf(clampf(v, 0, 65535)); }
 
-TempRegulator::Snap TempRegulator::snap() const {
-    Snap s;
-    s.alpha = s16(_est.alpha() * 1000);
-    s.b = u16(_est.b() * 10000);
-    s.sigmaB = u16(_est.sigmaB() * 10000);
-    s.beta = s16(_est.beta() * 100);
-    s.d = s16(_est.d() * 10000);
-    s.q = s16(_log.Q * 1000);
-    s.uCmd = u16(_log.uCmd * 1000);
-    s.flags = (uint8_t)((_started ? 1 : 0) | (_log.fallback ? 2 : 0) | (_log.oneWin ? 4 : 0)
-                        | (_log.night ? 8 : 0) | (_log.emergency ? 16 : 0));
-    return s;
+void TempRegulator::fillRec(uint32_t now, uint32_t clockS, float Tm, float uAvg, bool paused, bool decided,
+                            const WinView v[2], const Job* jobs, uint8_t n) {
+    TempRec& r = _rec;
+    uint16_t dtMs = r.dtMs;
+    r = TempRec();
+    r.dtMs = dtMs;
+    r.time = clockS ? clockS : ((now / 1000) | TEMP_REC_UPTIME);
+    r.ms = now;
+    r.Tm = Tm;
+    r.uAvg = uAvg;
+    r.setT = _setT10;
+    for (uint8_t i = 0; i < 2; i++) {
+        r.pos[i] = v[i].pos; r.home[i] = v[i].home; r.limit[i] = v[i].limit;
+        r.win[i] = (uint8_t)((v[i].eligible ? 1 : 0) | (((uint8_t)v[i].posState & 3) << 1));
+    }
+    for (uint8_t k = 0; k < n; k++) {
+        uint8_t w = jobs[k].window & 1;
+        r.win[w] |= jobs[k].type == JobType::CLOSE ? 16 : 8;
+    }
+    r.alpha = s16(_est.alpha() * 1000);
+    r.b = u16(_est.b() * 10000);
+    r.sigmaB = u16(_est.sigmaB() * 10000);
+    r.beta = s16(_est.beta() * 100);
+    r.d = s16(_est.d() * 10000);
+    r.innov = s16(_est.innov() * 1000);
+    r.q = s16(_log.Q * 1000);
+    r.uCmd = u16(_log.uCmd * 1000);
+    r.flags = (uint8_t)((_started ? 1 : 0) | (_log.fallback ? 2 : 0) | (_log.oneWin ? 4 : 0)
+                        | (_log.night ? 8 : 0) | (decided && _log.emergency ? 16 : 0) | (clockS ? 32 : 0)
+                        | (decided ? 64 : 0) | (paused ? 128 : 0));
+    r.mode = (uint8_t)(TEMP_REC_VERSION << 4);
+    _recNew = true;
 }

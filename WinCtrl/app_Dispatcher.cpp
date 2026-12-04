@@ -1,4 +1,6 @@
 #include "app_Dispatcher.h"
+#include "app_TempConv.h"
+#include "Clock.h"
 
 void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
     _model = model;
@@ -10,8 +12,13 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
         _w[i].begin(i, model, now);
     }
     _relay.begin(now);
-    _temp.setSettings(s.temp);
-    _temp.begin(now);
+    {
+        float beta, gamma;
+        TempClimate::normal(0, beta, gamma);      // 시계를 알면 그달 값으로 바꾼다
+        _temp.begin(TmParams(), TrParams(), beta, gamma);
+        _temp.setSetpoint(s.temp.setT);
+        _month = 0;
+    }
     _estop.set(false);
     _tempSum = 0;
     _tempN = 0;
@@ -23,7 +30,6 @@ void Dispatcher::pushEvent(uint8_t window, Cause c) {
     e.window = window;
     e.cause = c;
     _eventCount++;
-    if (isFaultCause(c)) _temp.resetStep();
 }
 
 // 전원 켤 때: 온도 센서 2초, MC 자가 점검 (MC 없음 설정이면 하지 않음).
@@ -47,13 +53,11 @@ void Dispatcher::alert(const Alert& a, uint32_t now) {
     case AlertType::STOP_ALL:
         _w[0].stop(now);
         _w[1].stop(now);
-        _temp.resetStep();
         break;
     case AlertType::CLEAR_FAULT:
         for (uint8_t i = 0; i < 2; i++) {
             if (a.window == 0xFF || a.window == i) _w[i].clearFault(now);
         }
-        _temp.resetStep();
         break;
     case AlertType::RECHECK_SENSOR:
         if (a.window < 2) _w[a.window].recheckSensor();
@@ -83,7 +87,6 @@ bool Dispatcher::job(const Job& j, uint32_t now) {
     (void)now;
     if (!_bootDone || j.window > JOB_BOTH) return false;
     if (j.type == JobType::SETTINGS_CHANGED) return false;
-    if (j.source == JobSource::ENCODER) _temp.resetStep();   // 모터에 직접 목표를 넣으면 처음 크기로
     if (j.window != JOB_BOTH) return _w[j.window].submit(j);
 
     // 위치 동기: 같은 주기에 두 창 모두에 넣는다. 목표가 -1이면 CLOSE
@@ -108,7 +111,7 @@ void Dispatcher::settingsChanged(const Settings& s, uint8_t timesMask, uint8_t c
     for (uint8_t i = 0; i < 2; i++) {
         _w[i].settingsChanged(s.win[i], (timesMask >> i) & 1, (calMask >> i) & 1);
     }
-    _temp.setSettings(s.temp);
+    _temp.setSetpoint(s.temp.setT);
     if (setChanged) _temp.decideNow();            // 설정 온도를 바꾸면 바로 판단 (2026-11-26)
     if (!s.temp.sensorAuto) _tempFound = false;
     else if (!wasAuto && _bootDone) {
@@ -121,6 +124,7 @@ void Dispatcher::settingsChanged(const Settings& s, uint8_t timesMask, uint8_t c
 
 ControlOutputs Dispatcher::step(const ControlInputs& in) {
     uint32_t now = in.now;
+    _nowMs = now;
     ControlOutputs out = {};
 
     if (!_bootDone) bootStep(in);
@@ -132,7 +136,6 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
     // 비상정지: 버튼 뒤 전압이 없음
     bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, ESTOP_DEBOUNCE_MS);
     for (uint8_t i = 0; i < 2; i++) _w[i].setEstop(pressed, now);
-    if (pressed) _temp.resetStep();
 
     // 창 2개의 상태 흐름. MC가 없으면 MC를 기다리지 않고 바로 구동한다
     bool ready = !_s.relayUse || _relay.ready();
@@ -184,10 +187,20 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         } else {
             _tempBadPending = false;
             _tempValid = true;
-            _tempValue = TempControl::toTemp(in.tempUa, _s.temp);
+            _tempValue = TempConv::toTemp(in.tempUa, _s.temp);
         }
 
-        TempControl::WinView v[2];
+        // 시계를 처음 알거나 달이 바뀌면 그달 평년값 (외기 처음 값, 일교차)
+        if (in.clockS) {
+            uint8_t m = Clock::fromSeconds(in.clockS).month;
+            if (m != _month) {
+                float beta, gamma;
+                TempClimate::normal(m, beta, gamma);
+                _temp.setClimate(beta, gamma);
+                _month = m;
+            }
+        }
+        TempRegulator::WinView v[2];
         for (uint8_t i = 0; i < 2; i++) {
             WinState st = _w[i].state();
             v[i].eligible = _s.win[i].link && _w[i].configured() && st != WinState::FAULT
@@ -198,7 +211,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             v[i].limit = _w[i].limitPos();
         }
         Job jobs[2];
-        uint8_t n = _temp.tick(now, _tempValid, _tempValue, _menu || _manual, v, jobs);
+        uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual, v, jobs);
         for (uint8_t k = 0; k < n; k++) _w[jobs[k].window].submit(jobs[k]);
     }
     return out;
@@ -209,21 +222,15 @@ void Dispatcher::fillStatus(Status& st) const {
     st.temp.found = _tempFound;
     st.temp.valid = _tempFound && _tempValid;
     st.temp.temp = _tempValue;
-    st.temp.predicted = _temp.predicted();
-    st.temp.slope = _temp.slope();
-    st.temp.nextS = _temp.nextDecisionS();
+    st.temp.nextS = (_menu || _manual) ? 0 : _temp.nextDecisionS(_nowMs);
     st.temp.paused = _menu || _manual;
     st.temp.manual = _manual;
-    st.temp.periodS = (uint16_t)(_temp.decisionMs() / 1000);
-    st.temp.respS = _temp.responseS();
-    st.temp.respLastS = _temp.lastResponseS();
-    st.temp.respCount = _temp.responseCount();
-    st.temp.trend = _temp.trend();
-    st.temp.revCount = _temp.reversalCount();
-    st.temp.revHeld = _temp.lastReversalHeld();
-    st.temp.gain = _temp.gain();
-    st.temp.gainCount = _temp.gainCount();
-    st.temp.settling = _temp.settling();
+    const TempRec& r = _temp.lastRec();
+    st.temp.alpha = r.alpha;
+    st.temp.b = r.b;
+    st.temp.q = r.q;
+    st.temp.uCmd = r.uCmd;
+    st.temp.flags = r.flags;
     st.model = _model;
     st.bootDone = _bootDone;
     st.estop = _estop.value();
@@ -235,6 +242,12 @@ void Dispatcher::fillStatus(Status& st) const {
     st.tempUa = _lastTempUa;
     st.eventCount = _eventCount;
     for (uint8_t i = 0; i < EVENT_RING_SIZE; i++) st.events[i] = _events[i];
+}
+
+bool Dispatcher::takeTempRec(TempRec& r) {
+    if (!_temp.takeRec(r)) return false;
+    r.mode |= (uint8_t)((_manual ? 1 : 0) | (_menu ? 2 : 0));
+    return true;
 }
 
 bool Dispatcher::statusLedOn(uint32_t now) const {

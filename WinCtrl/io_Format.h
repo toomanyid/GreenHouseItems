@@ -47,9 +47,9 @@ void notSetLines(char* r0, char* r1, uint8_t mask);
     void basicLines(char* r0, char* r1, uint8_t page, uint8_t noHome, bool last);
     // 2004 LCD 아래 두 줄 (개발 시험용, 20글자). 최근 10분 성적
     //   "12:34 E0.42 B 87 M 3"  시:분, 평균 오차(도), 불감대 안 %, 움직인 횟수
-    //   "+1.2 -0.8 G640  WAIT"  가장 높이/낮게 벗어난 것(도), 효과의 세기, 효과를 기다리는 중
+    //   "+1.2 -0.8 U23.4 1W"   가장 높이/낮게 벗어난 것(도), 온도제어 개도 명령 %, 상태 (FB/NT/EM/1W)
     void devLines(char* a, char* b, bool timeOk, uint8_t hh, uint8_t mm, const StatRolling& r,
-                  int32_t gain, bool settling);
+                  uint16_t uCmd, uint8_t flags);
 
 // 작은 글씨 화면의 창 한 줄 (스펙 7절). "1 45.0>99.9    ^", "1 ERR OVERLOAD !"
 // warn: 그 창의 미확인 경고(없으면 NONE). 고장이 아니므로 창이 움직여도 문구를 남기고 줄 끝 글자는 그대로
@@ -95,9 +95,6 @@ void wideLine(char* out, uint8_t num, pct_t p, const WideSlots& s, bool selected
 // wideLine이 쓰는 숫자를 need에 표시한다
 void wideNeed(bool need[10], pct_t p);
 
-// 자동 판단 상태 두 글자: 예측 온도가 설정 온도 + 불감대보다 높으면 "OP"(열 차례), 설정 온도 - 불감대보다
-// 낮으면 "CL"(닫을 차례), 그 사이면 "HD"(그대로). app_TempControl과 같은 기준, 0.1도 단위 (2026-11-25)
-const char* autoState(int16_t predicted, int16_t setT, int16_t deadband);
 // 다음 판단까지 남은 초를 3글자 오른쪽 맞춤으로 ("  8", " 45", "600")
 void waitSecs3(char* out, uint16_t s);
 

@@ -86,15 +86,15 @@ uint16_t bumpBootCount() {
     return n;
 }
 
-// ---------------- 30초 원본 ----------------
+// ---------------- 온도제어 10초 기록 ----------------
 static bool     s_fsOk = false;
 static uint32_t s_first = 0, s_last = 0;          // 남아 있는 파일 번호 (s_first ~ s_last)
 static uint32_t s_lastN = 0;                       // 마지막 파일의 건수
-static StatRaw  s_pend[RAW_BATCH];
+static TempRec  s_pend[RAW_BATCH];
 static uint8_t  s_pendN = 0;
-static const char* RAW_IDX = "/raw.idx";
+static const char* RAW_IDX = "/t.idx";
 
-static void chunkName(uint32_t k, char* out) { snprintf(out, 16, "/r%lu.bin", (unsigned long)k); }
+static void chunkName(uint32_t k, char* out) { snprintf(out, 16, "/t%lu.bin", (unsigned long)k); }
 
 static bool saveIdx() {
     File x = LittleFS.open(RAW_IDX, "w");
@@ -111,6 +111,20 @@ bool rawBegin() {
     // 옛 기록 (10분 요약 2026-11-28 ~ 12-03)
     if (LittleFS.exists("/st.bin")) LittleFS.remove("/st.bin");
     if (LittleFS.exists("/st.idx")) LittleFS.remove("/st.idx");
+    // 옛 30초 원본 (2026-12-03 ~ 12-04): /r<k>.bin, /raw.idx
+    File o = LittleFS.open("/raw.idx", "r");
+    if (o) {
+        uint32_t v[2];
+        bool ok = o.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] <= v[1] && v[1] - v[0] < 1000;
+        o.close();
+        if (ok) for (uint32_t k = v[0]; k <= v[1]; k++) {
+            char nm[16];
+            snprintf(nm, sizeof(nm), "/r%lu.bin", (unsigned long)k);
+            if (LittleFS.exists(nm)) LittleFS.remove(nm);
+        }
+        LittleFS.remove("/raw.idx");
+        Serial.println("[raw] old 30 s records removed");
+    }
     s_first = s_last = 0; s_lastN = 0;
     File f = LittleFS.open(RAW_IDX, "r");
     if (f) {
@@ -121,14 +135,14 @@ bool rawBegin() {
     char nm[16];
     chunkName(s_last, nm);
     File c = LittleFS.open(nm, "r");
-    if (c) { s_lastN = (uint32_t)(c.size() / sizeof(StatRaw)); c.close(); }
-    Serial.printf("[raw] flash records %lu (cap %lu = %lu days, 30 s each), FS used %lu/%lu bytes\n",
-                  (unsigned long)rawCount(), (unsigned long)RAW_CAP, (unsigned long)(RAW_CAP / 2880),
+    if (c) { s_lastN = (uint32_t)(c.size() / sizeof(TempRec)); c.close(); }
+    Serial.printf("[raw] flash records %lu (cap %lu = %lu days, 10 s each), FS used %lu/%lu bytes\n",
+                  (unsigned long)rawCount(), (unsigned long)RAW_CAP, (unsigned long)(RAW_CAP / 8640),
                   (unsigned long)LittleFS.usedBytes(), (unsigned long)LittleFS.totalBytes());
     return true;
 }
 
-void rawAppend(const StatRaw& r) {
+void rawAppend(const TempRec& r) {
     s_pend[s_pendN++] = r;
     if (s_pendN >= RAW_BATCH && !rawFlush()) s_pendN = 0;   // 못 쓰면 버리고 다시 모은다
 }
@@ -155,7 +169,7 @@ bool rawFlush() {
         if (!f) return false;
         uint32_t room = RAW_CHUNK - s_lastN, k = s_pendN - i;
         if (k > room) k = room;
-        size_t bytes = k * sizeof(StatRaw);
+        size_t bytes = k * sizeof(TempRec);
         ok = ok && f.write((const uint8_t*)&s_pend[i], bytes) == bytes;
         f.close();
         if (ok) { s_lastN += k; i = (uint8_t)(i + k); }
@@ -167,7 +181,7 @@ bool rawFlush() {
 
 uint32_t rawCount() { return (s_last - s_first) * RAW_CHUNK + s_lastN + s_pendN; }
 
-void rawEach(uint32_t n, void (*fn)(const StatRaw&, void*), void* ctx) {
+void rawEach(uint32_t n, void (*fn)(const TempRec&, void*), void* ctx) {
     if (n > rawCount()) n = rawCount();
     uint32_t fromFlash = n > s_pendN ? n - s_pendN : 0;
     if (fromFlash && s_fsOk) {
@@ -178,8 +192,8 @@ void rawEach(uint32_t n, void (*fn)(const StatRaw&, void*), void* ctx) {
             File f = LittleFS.open(nm, "r");
             if (!f) continue;
             uint32_t from = k == s_first + skip / RAW_CHUNK ? skip % RAW_CHUNK : 0;
-            StatRaw r;
-            if (from == 0 || f.seek(from * sizeof(StatRaw)))
+            TempRec r;
+            if (from == 0 || f.seek(from * sizeof(TempRec)))
                 while (f.read((uint8_t*)&r, sizeof(r)) == sizeof(r)) fn(r, ctx);
             f.close();
         }

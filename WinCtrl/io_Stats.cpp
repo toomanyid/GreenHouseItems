@@ -1,6 +1,5 @@
 #include "io_Stats.h"
 
-static_assert(sizeof(StatRaw) == 32, "StatRaw는 32바이트");
 
 namespace StatMath {
 uint32_t isqrt(uint64_t v) {

@@ -32,10 +32,6 @@ enum Fmt_ : uint8_t {
     F_MAXRUN,    // 초, -1이면 AUTO
     F_SENS,      // AUTO/OFF + FOUND/NONE
     F_TEMP,      // 0.1도 "28.0C"
-    F_SECS,      // 초 정수 "60s"
-    F_TIMEOFF,   // 시간, 0이면 OFF
-    F_MIN,       // 분 "5min"
-    F_MINOFF,    // 분, 0이면 OFF
     F_OFFSET,    // 0.1도 부호 있음
     F_ONOFF,
     F_HAVE,      // USED/NONE (MC)
@@ -68,17 +64,11 @@ const FieldDef WIN_FIELDS[W_COUNT] = {
 };
 
 enum TempField : uint8_t {
-    T_SET, T_DB, T_PERIOD, T_STEP, T_ADD, T_MAX, T_SLOPE, T_AHEAD, T_4, T_20, T_OFFSET, T_COUNT
+    T_SET, T_4, T_20, T_OFFSET, T_COUNT
 };
+// 옛 온도제어의 항목(불감대, 판단 주기, 단계, 기울기 구간, 내다보기)은 2026-12-04에 뺐다 (값은 저장 모양에만 남음)
 const FieldDef TEMP_FIELDS[T_COUNT] = {
     { "T SET",      0, 500, 5, F_TEMP },
-    { "T DEADBAND", 5, 50, 5, F_TEMP },
-    { "T PERIOD",   10, 600, 10, F_SECS },
-    { "T STEP",     50, 6000, CS_STEP, F_TIME },
-    { "T STEP ADD", 0, 3000, CS_STEP, F_TIMEOFF },
-    { "T STEP MAX", 50, 12000, CS_STEP, F_TIME },
-    { "T SLOPE",    1, 30, 1, F_MIN },
-    { "T AHEAD",    0, 15, 1, F_MINOFF },
     { "T AT 4MA",   -500, 500, 5, F_TEMP },
     { "T AT 20MA",  0, 1500, 5, F_TEMP },
     { "T OFFSET",   -50, 50, 1, F_OFFSET },
@@ -180,12 +170,11 @@ private:
     mutable DateTime _clkEdit = {};   // 메뉴에서 고치는 중인 시각
     Stats    _stats;
     uint32_t _secMs = 0;
-    uint32_t _rawKey = 0xFFFFFFFF;
-    // 새 온도제어(하우스 모형)를 그림자로 돌린다: 실제 온도와 창 위치로 계산만 하고 창은 움직이지 않는다.
-    // 값은 30초 원본에 남긴다 (2026-12-03). 펌웨어의 온도제어는 아직 app_TempControl
-    TempRegulator _shadow;
-    uint8_t  _shadowMonth = 0;
-    void shadowTick(uint32_t now, uint32_t clockS);
+    uint32_t _statusTextMs = 0;
+    uint32_t _recDropSeen = 0;
+    // 온도제어의 10초 기록을 제어 태스크에서 받아 플래시에 남긴다 (2026-12-04)
+    void drainRecs();
+    void logDecision(const TempRec& r) const;
     bool     _prevMoving = false;
     Status   _dbgPrev = {};
     bool     _dbgHave = false;
@@ -347,7 +336,7 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     _enc.begin(PIN_ENC_A, PIN_ENC_B, PIN_ENC_SW);
     _lcd.begin(PIN_LCD_SDA, PIN_LCD_SCL);
     logLcd("begin");
-    // RTC (LCD와 같은 I2C), 30초 원본(플래시 30일)
+    // RTC (LCD와 같은 I2C), 온도제어 10초 기록(플래시 3일)
     _rtc.begin();
     syncClock(millis());
     Store::rawBegin();
@@ -356,11 +345,6 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
         int64_t owner;
         Store::loadBot(token, sizeof(token), owner);
         Net::begin(token, owner);
-    }
-    {
-        float beta, gamma;
-        TempClimate::normal(4, beta, gamma);       // 시계를 읽으면 그 달 값으로 다시 시작
-        _shadow.begin(TmParams(), TrParams(), beta, gamma);
     }
     _startMs = millis();
     _lastInputMs = _startMs;
@@ -504,15 +488,10 @@ static void detailLog(const Status& st, uint32_t now) {
 }
 
 // 디버그 로그 (io_Debug.h의 단계). 상태 복사본을 지난 것과 비교해 바뀐 것만 찍는다
-// 0.1 단위 정수를 "-0.5"처럼 (부호는 음수만), 0.01 단위를 "+0.05"처럼
+// 0.1 단위 정수를 "-0.5"처럼 (부호는 음수만)
 static const char* tenths(char* out, int32_t v) {
     int32_t a = v < 0 ? -v : v;
     snprintf(out, 12, "%s%ld.%ld", v < 0 ? "-" : "", (long)(a / 10), (long)(a % 10));
-    return out;
-}
-static const char* hundredths(char* out, int32_t v) {
-    int32_t a = v < 0 ? -v : v;
-    snprintf(out, 12, "%c%ld.%02ld", v < 0 ? '-' : '+', (long)(a / 100), (long)(a % 100));
     return out;
 }
 
@@ -538,23 +517,7 @@ void Ui::debugLog(uint32_t now) {
             }
             if (c.relayOn != p.relayOn)
                 Serial.printf("[mc] %s  %ldmV\n", c.relayOn ? "ON" : "OFF", (long)c.relayMv);
-            // 온도 판단: 다음 판단까지 남은 초가 다시 커지면 방금 판단한 것
-            if (c.temp.found && c.temp.nextS > p.temp.nextS && !c.temp.paused) {
-                char t0[12], t1[12], t2[12], t3[12];
-                Serial.printf("[temp] decide: now %sC pred %sC set %sC slope %sC/min\n",
-                              tenths(t0, c.temp.temp), tenths(t1, c.temp.predicted),
-                              tenths(t2, _s.temp.setT), hundredths(t3, c.temp.slope));
-            }
-            // 개발용: 흐름 역전과 반응 시간 (동작은 로그와 상관없이 늘 스스로 한다)
-            if (c.temp.revCount != p.temp.revCount)
-                Serial.printf("[temp] trend reversed to %s: %s\n", c.temp.trend > 0 ? "RISING" : "FALLING",
-                              c.temp.revHeld ? "effect of our move, hold and restart period" : "outside change (sun/cloud), no action yet");
-            if (c.temp.gainCount != p.temp.gainCount)
-                Serial.printf("[temp] effect measured: gain %ld (0.0001C/min per s, n %u)\n", (long)c.temp.gain,
-                              (unsigned)c.temp.gainCount);
-            if (c.temp.respCount != p.temp.respCount)
-                Serial.printf("[temp] response %us (estimate %us, period %us)\n", (unsigned)c.temp.respLastS,
-                              (unsigned)c.temp.respS, (unsigned)c.temp.periodS);
+            // 온도 판단은 10초 기록을 받을 때 남긴다 (logDecision)
             if (c.temp.found && c.temp.valid != p.temp.valid)
                 Serial.printf("[temp] sensor %s\n", c.temp.valid ? "OK" : "LOST");
         }
@@ -617,11 +580,11 @@ bool Ui::clockNow(uint32_t now, DateTime& t) const {
 uint32_t Ui::stampNow(uint32_t now, bool& rtc) const {
     rtc = _clockOk;
     if (_clockOk) return _clockBase + (now - _clockMs) / 1000;
-    return (now / 1000) | STAT_TIME_UPTIME;
+    return (now / 1000) | TEMP_REC_UPTIME;
 }
 
 void Ui::printStamp(uint32_t stamp) const {
-    if (stamp & STAT_TIME_UPTIME) { Serial.printf("up+%lus", (unsigned long)(stamp & ~STAT_TIME_UPTIME)); return; }
+    if (stamp & TEMP_REC_UPTIME) { Serial.printf("up+%lus", (unsigned long)(stamp & ~TEMP_REC_UPTIME)); return; }
     DateTime t = Clock::fromSeconds(stamp);
     Serial.printf("%04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
@@ -657,37 +620,48 @@ void Ui::saveClockField(uint32_t now) {
 static void fmtFixed(char* out, size_t n, int32_t v, int32_t div, bool none) {
     if (none) { snprintf(out, n, "-"); return; }
     int32_t a = v < 0 ? -v : v;
-    snprintf(out, n, "%s%ld.%ld", v < 0 ? "-" : "", (long)(a / div), (long)(a % div));
+    int digits = div >= 10000 ? 4 : div >= 1000 ? 3 : div >= 100 ? 2 : 1;
+    snprintf(out, n, "%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), digits, (long)(a % div));
 }
 
-// 새 온도제어 그림자 (1초마다). 창 정보는 제어 태스크의 온도제어와 같은 조건으로 만든다
-void Ui::shadowTick(uint32_t now, uint32_t clockS) {
-    if (clockS) {
-        uint8_t m = Clock::fromSeconds(clockS).month;
-        if (m != _shadowMonth) {
-            float beta, gamma;
-            TempClimate::normal(m, beta, gamma);
-            if (_shadowMonth == 0) _shadow.begin(TmParams(), TrParams(), beta, gamma);
-            else _shadow.setGamma(gamma);
-            _shadowMonth = m;
-        }
+// 제어 태스크가 모아 둔 온도제어 10초 기록을 플래시 쪽으로 (10분마다 모아 쓴다)
+void Ui::drainRecs() {
+    TempRec r;
+    while (ControlTask::popTempRec(r)) {
+        uint32_t before = Store::rawCount();
+        Store::rawAppend(r);
+        if (Dbg::on(Dbg::ACTION) && Store::rawCount() <= before)
+            Serial.println("[raw] flash write FAILED: 10 min of records dropped");
+        if ((r.flags & 64) && Dbg::on(Dbg::ACTION)) logDecision(r);
     }
-    TempRegulator::WinView v[2];
+    uint32_t d = ControlTask::tempRecDropped();
+    if (d != _recDropSeen) {
+        Serial.printf("[raw] %lu records dropped (screen task too slow)\n", (unsigned long)(d - _recDropSeen));
+        _recDropSeen = d;
+    }
+}
+
+// 2단계: 온도제어 판단 한 줄
+void Ui::logDecision(const TempRec& r) const {
+    char q[12], u[12], a[12], b[12], be[12], st[12];
+    fmtFixed(st, sizeof(st), r.setT, 10, false);
+    fmtFixed(q, sizeof(q), r.q, 1000, false);
+    fmtFixed(u, sizeof(u), r.uCmd, 10, false);
+    fmtFixed(a, sizeof(a), r.alpha, 1000, false);
+    fmtFixed(b, sizeof(b), r.b, 10000, false);
+    fmtFixed(be, sizeof(be), r.beta, 100, false);
+    char jobs[24] = "";
     for (uint8_t i = 0; i < 2; i++) {
-        const WindowStatus& w = _st.win[i];
-        v[i].eligible = _s.win[i].link && w.configured && w.state != WinState::FAULT
-                     && w.state != WinState::ESTOP && w.state != WinState::CALIBRATING;
-        v[i].posState = w.posState;
-        v[i].pos = w.pos;
-        v[i].home = w.home;
-        v[i].limit = w.limit;
+        if (r.win[i] & 8) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u MOVE", (unsigned)(i + 1)); }
+        if (r.win[i] & 16) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u CLOSE", (unsigned)(i + 1)); }
     }
-    _shadow.setSetpoint(_s.temp.setT);
-    Job jobs[2];
-    _shadow.tick(now, clockS, _st.temp.found && _st.temp.valid, _st.temp.temp, _st.temp.paused, v, jobs);   // 잡은 버린다
+    Serial.printf("[temp] decide T %.2f set %s Q %s u %s%% (now %.1f%%) a %s b %s beta %s%s%s%s%s ->%s\n",
+                  (double)r.Tm, st, q, u, (double)(r.uAvg * 100), a, b, be,
+                  (r.flags & 2) ? " FALLBACK" : "", (r.flags & 8) ? " NIGHT" : "", (r.flags & 4) ? " ONE-WIN" : "",
+                  (r.flags & 16) ? " EMERGENCY" : "", jobs[0] ? jobs : " none");
 }
 
-// 1초마다: 성적 한 칸, 새 온도제어 그림자, 30초마다 원본(플래시, 10분마다 모아서), 2004 아래 두 줄
+// 1초마다: 성적 한 칸, 제어 태스크에 시각, 온도제어 10초 기록(플래시, 10분마다 모아서), 2004 아래 두 줄
 void Ui::statsTick(uint32_t now) {
     if (_secMs == 0) { _secMs = now; return; }
     if (now - _secMs < 1000) return;
@@ -706,7 +680,6 @@ void Ui::statsTick(uint32_t now) {
     _prevMoving = moving;
     smp.pos1 = posPct(_st.win[0]);
     smp.pos2 = posPct(_st.win[1]);
-    smp.gain = _st.temp.gain;
     smp.warn = _log.hasUnacked();
     // 창이 이미 끝이라 원하는 온도로 갈 수 없음: 추운데 움직일 수 있는 창이 모두 CLOSE,
     // 더운데 모두 상한 리밋(없으면 top). 움직일 수 있는 창이 없어도 같다
@@ -727,44 +700,29 @@ void Ui::statsTick(uint32_t now) {
 
     bool rtc;
     uint32_t stamp = stampNow(now, rtc);
-    uint32_t sec = stamp & ~STAT_TIME_UPTIME;
-    shadowTick(now, rtc ? sec : 0);
-    uint32_t r30 = sec / 30;
-    if (r30 != _rawKey) {
-        _rawKey = r30;
-        StatRaw r = {};
-        r.time = stamp;
-        r.temp = _st.temp.valid ? _st.temp.temp : (int16_t)-32768;
-        r.setT = _s.temp.setT;
-        r.pos1 = smp.pos1;
-        r.pos2 = smp.pos2;
-        r.slope = _st.temp.slope;
-        r.gain10 = (uint16_t)(_st.temp.gain / 10 > 65535 ? 65535 : _st.temp.gain / 10);
-        TempRegulator::Snap m = _shadow.snap();
-        r.alpha = m.alpha; r.b = m.b; r.sigmaB = m.sigmaB; r.beta = m.beta; r.d = m.d; r.q = m.q; r.uCmd = m.uCmd;
-        r.flags = (uint8_t)(m.flags | (rtc ? 32 : 0));
-        uint32_t before = Store::rawCount();
-        Store::rawAppend(r);
-        {
-            // 텔레그램 /status 답 (30초마다 새로)
-            char t[400], tt[8], st[8], p1[8], p2[8];
-            fmtFixed(tt, sizeof(tt), r.temp, 10, r.temp == -32768);
-            fmtFixed(st, sizeof(st), r.setT, 10, false);
-            fmtFixed(p1, sizeof(p1), r.pos1, 10, r.pos1 < 0);
-            fmtFixed(p2, sizeof(p2), r.pos2, 10, r.pos2 < 0);
-            DateTime d = Clock::fromSeconds(sec);
-            char when[24];
-            if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
-            else strcpy(when, "시계 없음");
-            snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n온도 %s / 설정 %s%s\n창1 %s%% 창2 %s%%\n"
-                     "새 제어(그림자) 개도 %u.%u%%%s\n기록 %lu건",
-                     PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, tt, st,
-                     _st.temp.paused ? " (멈춤)" : "", p1, p2, (unsigned)(r.uCmd / 10), (unsigned)(r.uCmd % 10),
-                     (r.flags & 2) ? " 단순 규칙" : ((r.flags & 8) ? " 밤" : ""), (unsigned long)Store::rawCount());
-            Net::setStatusText(t);
-        }
-        if (Dbg::on(Dbg::ACTION) && Store::rawCount() <= before)
-            Serial.println("[raw] flash write FAILED: 10 min of records dropped");
+    ControlTask::setClock(rtc ? stamp : 0);
+    drainRecs();
+    if (now - _statusTextMs >= 30000 || _statusTextMs == 0) {
+        // 텔레그램 /status 답 (30초마다 새로)
+        _statusTextMs = now | 1;
+        uint32_t sec = stamp & ~TEMP_REC_UPTIME;
+        char t[400], tt[8], st[8], p1[8], p2[8], uc[8];
+        fmtFixed(tt, sizeof(tt), _st.temp.temp, 10, !(_st.temp.found && _st.temp.valid));
+        fmtFixed(st, sizeof(st), _s.temp.setT, 10, false);
+        fmtFixed(p1, sizeof(p1), smp.pos1, 10, smp.pos1 < 0);
+        fmtFixed(p2, sizeof(p2), smp.pos2, 10, smp.pos2 < 0);
+        fmtFixed(uc, sizeof(uc), _st.temp.uCmd, 10, false);
+        DateTime d = Clock::fromSeconds(sec);
+        char when[24];
+        if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
+        else strcpy(when, "시계 없음");
+        uint8_t f = _st.temp.flags;
+        snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n온도 %s / 설정 %s%s\n창1 %s%% 창2 %s%%\n"
+                 "온도제어 개도 명령 %s%%%s\n기록 %lu건 (10초)",
+                 PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, tt, st,
+                 _st.temp.paused ? (_st.temp.manual ? " (수동)" : " (메뉴)") : "", p1, p2, uc,
+                 (f & 2) ? " 단순 규칙" : ((f & 8) ? " 밤" : ((f & 4) ? " 한 창" : "")), (unsigned long)Store::rawCount());
+        Net::setStatusText(t);
     }
 #ifdef WINCTRL_DEVINFO
     // 2004 아래 두 줄: 시:분과 최근 10분 성적 (개발 시험 빌드만)
@@ -772,7 +730,7 @@ void Ui::statsTick(uint32_t now) {
         DateTime t = {};
         bool ok = clockNow(now, t);
         char a[21], b[21];
-        Fmt::devLines(a, b, ok, t.hour, t.minute, _stats.rolling(), _st.temp.gain, _st.temp.settling);
+        Fmt::devLines(a, b, ok, t.hour, t.minute, _stats.rolling(), _st.temp.uCmd, _st.temp.flags);
         _lcd.setDevLine(0, a);
         _lcd.setDevLine(1, b);
     }
@@ -866,33 +824,33 @@ bool Ui::serialCommand(const char* line) {
         return true;
     }
     if (strcmp(w, "raw") == 0) {
+        // 온도제어 10초 기록 (2026-12-04). 칸은 README "온도제어 10초 기록". 1시간 약 5초, 24시간 약 2분 걸린다
         uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 1;
-        uint32_t n = hours * 120;
+        if (hours > 72) hours = 72;
+        uint32_t n = hours * 360;
         uint32_t cnt = Store::rawCount();
         if (n > cnt) n = cnt;
-        Serial.printf("[raw] %lu of %lu records (30 s each, flash)\n", (unsigned long)n, (unsigned long)cnt);
-        Serial.println("time,tempC,setC,pos1,pos2,slopeC/min,gain,alpha,b,sigmaB,betaC,d,Q,uCmd%,flags");
+        Serial.printf("[raw] %lu of %lu records (10 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
+                      (unsigned)TEMP_REC_VERSION);
+        Serial.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,alpha,b,sigmaB,beta,d,innov,Q,uCmd%,flags,mode");
         DumpCtx ctx = { this, 0 };
-        Store::rawEach(n, [](const StatRaw& r, void* c) {
+        Store::rawEach(n, [](const TempRec& r, void* c) {
             const Ui* ui = ((DumpCtx*)c)->ui;
             ui->printStamp(r.time);
+            Serial.printf(",%lu,%u,%.9g,%.9g,", (unsigned long)r.ms, (unsigned)r.dtMs, (double)r.Tm, (double)r.uAvg);   // float 그대로 (다시 돌리기)
+            printFixed(r.setT, 10);
+            for (uint8_t i = 0; i < 2; i++)
+                Serial.printf(",%ld,%ld,%ld,%u", (long)r.pos[i], (long)r.home[i], (long)r.limit[i], (unsigned)r.win[i]);
             Serial.printf(",");
-            if (r.temp == -32768) Serial.printf("-"); else printFixed(r.temp, 10);
-            Serial.printf(",");  printFixed(r.setT, 10);
-            Serial.printf(",");
-            if (r.pos1 < 0) Serial.printf("-"); else printFixed(r.pos1, 10);
-            Serial.printf(",");
-            if (r.pos2 < 0) Serial.printf("-"); else printFixed(r.pos2, 10);
-            Serial.printf(",");  printFixed(r.slope, 100);
-            Serial.printf(",%lu,", (unsigned long)r.gain10 * 10);
             printFixed(r.alpha, 1000);  Serial.printf(",");
             printFixed(r.b, 10000);     Serial.printf(",");
             printFixed(r.sigmaB, 10000); Serial.printf(",");
             printFixed(r.beta, 100);    Serial.printf(",");
             printFixed(r.d, 10000);     Serial.printf(",");
+            printFixed(r.innov, 1000);  Serial.printf(",");
             printFixed(r.q, 1000);      Serial.printf(",");
             printFixed(r.uCmd, 10);
-            Serial.printf(",%u\n", r.flags);
+            Serial.printf(",%u,%u\n", (unsigned)r.flags, (unsigned)r.mode);
         }, &ctx);
         Serial.println("[raw] end");
         return true;
@@ -911,8 +869,9 @@ void Ui::tick() {
     Dbg::poll([](const char* l) { return s_ui.serialCommand(l); });
     debugLog(now);
     statsTick(now);
-    // 텔레그램 업데이트를 마쳤으면 모아 둔 30초 원본을 플래시에 쓰고 다시 켠다
+    // 텔레그램 업데이트를 마쳤으면 모아 둔 10초 기록을 플래시에 쓰고 다시 켠다
     if (Net::restartRequested()) {
+        drainRecs();
         Store::rawFlush();
         Serial.println("[net] restarting after update");
         delay(300);
@@ -1685,13 +1644,6 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         const TempSettings& t = s.temp;
         switch (i) {
         case T_SET: return t.setT;
-        case T_DB: return t.deadband;
-        case T_PERIOD: return t.periodS;
-        case T_STEP: return t.step;
-        case T_ADD: return t.stepAdd;
-        case T_MAX: return t.stepMax;
-        case T_SLOPE: return t.slopeMin;
-        case T_AHEAD: return t.aheadMin;
         case T_4: return t.t4;
         case T_20: return t.t20;
         default: return t.offset;
@@ -1739,13 +1691,6 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         TempSettings& t = s.temp;
         switch (i) {
         case T_SET: t.setT = (int16_t)v; break;
-        case T_DB: t.deadband = (int16_t)v; break;
-        case T_PERIOD: t.periodS = (uint16_t)v; break;
-        case T_STEP: t.step = v; break;
-        case T_ADD: t.stepAdd = v; break;
-        case T_MAX: t.stepMax = v; break;
-        case T_SLOPE: t.slopeMin = (uint8_t)v; break;
-        case T_AHEAD: t.aheadMin = (uint8_t)v; break;
         case T_4: t.t4 = (int16_t)v; break;
         case T_20: t.t20 = (int16_t)v; break;
         default: t.offset = (int16_t)v; break;
@@ -1796,18 +1741,6 @@ void Ui::fmtField(char* out, uint8_t i, int32_t v) const {
         snprintf(out, 16, "%s%ld.%ldC", v < 0 ? "-" : "", a / 10, a % 10);
         break;
     }
-    case F_SECS:
-        snprintf(out, 16, "%lds", (long)v); break;
-    case F_TIMEOFF:
-        if (v == 0) strcpy(out, "OFF");
-        else { Fmt::secs(b, v, 5); snprintf(out, 16, "%ss", b); }
-        break;
-    case F_MIN:
-        snprintf(out, 16, "%ldmin", (long)v); break;
-    case F_MINOFF:
-        if (v == 0) strcpy(out, "OFF");
-        else snprintf(out, 16, "%ldmin", (long)v);
-        break;
     case F_OFFSET:
         Fmt::tenthsSigned(b, v); snprintf(out, 16, "%sC", b); break;
     case F_HAVE:
@@ -2206,21 +2139,20 @@ void Ui::drawMenu() {
             Fmt::amps(d, w.overloadDnMa);
             snprintf(l1, sizeof(l1), "%s ^%s v%s", m, u, d);
         } else if (_page == 4) {
-            // 효과의 세기와 반응 시간 (2026-11-28): "G 640  R 250s", 모르면 "G ---"
-            header(l0, "DIAG EFFECT", 5, pages);
-            char g[8], r[8];
-            if (_st.temp.gain > 0) snprintf(g, sizeof(g), "%ld", (long)(_st.temp.gain > 99999 ? 99999 : _st.temp.gain));
-            else strcpy(g, "---");
-            if (_st.temp.respS) snprintf(r, sizeof(r), "%us", (unsigned)_st.temp.respS);
-            else strcpy(r, "---");
-            snprintf(l1, sizeof(l1), "G %-5s R %s%s", g, r, _st.temp.settling ? " W" : "");
+            // 하우스 모형 (2026-12-04): "A 0.900 B 0.0234"
+            header(l0, "DIAG MODEL", 5, pages);
+            char a[10], b[10];
+            fmtFixed(a, sizeof(a), _st.temp.alpha, 1000, !(_st.temp.flags & 1));
+            fmtFixed(b, sizeof(b), _st.temp.b, 10000, !(_st.temp.flags & 1));
+            snprintf(l1, sizeof(l1), "A %s B %s", a, b);
         } else {
+            // 마지막 판단 (2026-12-04): "U 23.4% Q 0.123", 단순 규칙이면 끝에 F, 밤이면 N
             header(l0, "DIAG TEMP", 4, pages);
-            char t[8];
-            Fmt::temp4(t, _st.temp.predicted);
-            int32_t sl = _st.temp.slope;
-            long a = sl < 0 ? -sl : sl;
-            snprintf(l1, sizeof(l1), "P%sC %c%ld.%02ld/m", t, sl < 0 ? '-' : '+', a / 100, a % 100);
+            char u[10], q[10];
+            fmtFixed(u, sizeof(u), _st.temp.uCmd, 10, false);
+            fmtFixed(q, sizeof(q), _st.temp.q, 1000, false);
+            uint8_t f = _st.temp.flags;
+            snprintf(l1, sizeof(l1), "U %s%% Q %s%s", u, q, (f & 2) ? " F" : ((f & 8) ? " N" : ""));
         }
         break;
     }

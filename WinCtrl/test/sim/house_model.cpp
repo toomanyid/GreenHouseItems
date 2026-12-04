@@ -1,6 +1,5 @@
 // 하우스 모형 온도제어 시뮬레이터 (새 온도제어 사양 6절, 2026-12-03). 펌웨어에 들어가지 않는다.
-//   g++ -std=c++11 -O2 -I. test/sim/house_model.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp \
-//       app_TempControl.cpp Settings.cpp -o /tmp/hm && /tmp/hm
+//   g++ -std=c++11 -O2 -I. test/sim/house_model.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp -o /tmp/hm && /tmp/hm
 //   /tmp/hm csv 4 1 > out.csv   : 시나리오 4, 씨앗 1의 30초 기록 (그래프용)
 // "실제 하우스"는 사양 2장 모형에 섞임 지연(창 → 효과)과 센서 지연을 더했다. 참값은 제어기에 숨긴다.
 // 그래프: test/sim/plot_model.py
@@ -14,6 +13,8 @@
 //   이 크기에서는 4월(1~6) 낮에 창을 다 열어도 설정을 넘는다 (그 하우스가 측창만으로 식힐 수 있는 한계).
 //   7 (12/04 같은 날): 새 밴드 안 82%, 저온 48분(열린 채 0), 동작 67, 모터 498초 / dev 78%, 60분(12), 17, 313초
 //   8 (구름 + 바람): 설정까지 오르지 않아 둘 다 창을 열지 않음
+//   목표 여유 0 (2026-12-04 사용자 결정, 펌웨어 기본): 7번 밴드 안 82%, 저온 48분, 동작 76, 모터 591초.
+//   옛 제어(dev)는 같은 날 펌웨어에서 지웠다 (위 dev 수치는 그 전 비교)
 //   C, UA 하루 보정은 이 모형에서 동작하지 않았고, 틀린 값이 들어가면 나빠져서 고정했다 (2026-12-03).
 //   제어기의 C, UA를 틀리게 넣은 결과: C 2.5 → 밴드 안 70%, C 0.4 → 모터 1101초, UA 0.02 → 72%
 #include <cstdio>
@@ -21,8 +22,6 @@
 #include <cstring>
 #include <cstdlib>
 #include "app_TempRegulator.h"
-#include "app_TempControl.h"
-#include "Settings.h"
 #include "Clock.h"
 #include "Sun.h"
 
@@ -61,7 +60,6 @@ struct Res {
     unsigned moves = 0; double motorS = 0;
 };
 
-// 두 제어기를 같은 모양으로 부르기
 struct NewCtl {
     TempRegulator r;
     void begin(const Scenario& s, double gamma) {
@@ -80,24 +78,10 @@ struct NewCtl {
     }
     const TempRegulator* reg() const { return &r; }
 };
-struct OldCtl {
-    TempControl tc;
-    void begin(const Scenario& s, double) {
-        TempSettings t; SettingsRules::defaultsTemp(t); t.sensorAuto = true; t.setT = (int16_t)lround(s.Tset * 10);
-        tc.setSettings(t); tc.begin(0);
-    }
-    uint8_t tick(uint32_t now, uint32_t, int16_t t, const TempRegulator::WinView v[2], Job j[2]) {
-        TempControl::WinView w[2];
-        for (int i = 0; i < 2; i++) { w[i].eligible = v[i].eligible; w[i].posState = v[i].posState; w[i].pos = v[i].pos; w[i].home = v[i].home; w[i].limit = v[i].limit; }
-        return tc.tick(now, true, t, false, w, j);
-    }
-    const TempRegulator* reg() const { return nullptr; }
-};
-
-static double mixLagS = 20, sensLagS = 20;
+static double mixLagS = 20, sensLagS = 20;   // 섞임 지연(창 → 효과), 센서 지연 (1차, 초)
 // 하우스 크기: 2026-12-04 시험 하우스 기록에 맞춤 (UA 0.018, 바람 없는 b 0.02). 사양 크기의 b 값에 BK를 곱한다.
 // 참 UA는 제어기 값(0.018)보다 10% 크게 둔다 (전에 0.06 대 0.05)
-static const double BK = 0.02 / 0.9;   // 섞임 지연(창 → 효과), 센서 지연 (1차, 초)
+static const double BK = 0.02 / 0.9;
 
 template <class Ctl>
 Res run(const Scenario& sc, unsigned seed, FILE* csv) {
@@ -229,5 +213,4 @@ int main(int argc, char** argv) {
     unsigned seeds = argc > 2 ? (unsigned)atoi(argv[2]) : 5;
     printf("밴드 = 설정 -0.5 ~ +2도. 구간 = 창을 닫았을 때 평형 온도가 설정+0.5 넘는 때(참값). 날마다 값 (섞임 지연 %.0f초, 센서 지연 %.0f초)\n", mixLagS, sensLagS);
     sweep<NewCtl>("새", only, seeds);
-    if (!getenv("NOOLD")) sweep<OldCtl>("dev", only, seeds);
 }

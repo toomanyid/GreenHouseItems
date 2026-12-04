@@ -170,7 +170,7 @@ static void tenthsSign(char* out, int16_t v) {     // "+1.2", "-0.8", 9.9까지
 }
 
 void devLines(char* a, char* b, bool timeOk, uint8_t hh, uint8_t mm, const StatRolling& r,
-              int32_t gain, bool settling) {
+              uint16_t uCmd, uint8_t flags) {
     char t[6], e[6], bnd[4];
     if (timeOk) snprintf(t, sizeof(t), "%02u:%02u", (unsigned)hh % 100, (unsigned)mm % 100);
     else strcpy(t, "--:--");
@@ -183,12 +183,13 @@ void devLines(char* a, char* b, bool timeOk, uint8_t hh, uint8_t mm, const StatR
         strcpy(bnd, "---");
     }
     snprintf(a, 21, "%s E%s B%s M%2u", t, e, bnd, (unsigned)(r.moves > 99 ? 99 : r.moves));
-    char o[6], u[6], g[7];
+    // 둘째 줄: 가장 높이/낮게 벗어난 도, 온도제어 개도 명령 %, 상태 (FB 단순 규칙, NT 밤, 1W 한 창, EM 긴급 닫기)
+    char o[6], u[6];
     if (r.n) { tenthsSign(o, r.maxOver); tenthsSign(u, r.maxUnder); }
     else { strcpy(o, " -  "); strcpy(u, " -  "); }
-    if (gain > 0) snprintf(g, sizeof(g), "%ld", (long)(gain > 99999 ? 99999 : gain));
-    else strcpy(g, "---");
-    snprintf(b, 21, "%s %s G%-5s%s", o, u, g, settling ? "WAIT" : "    ");
+    unsigned c = uCmd > 999 ? 999 : uCmd;
+    const char* st = (flags & 2) ? "FB" : (flags & 8) ? "NT" : (flags & 16) ? "EM" : (flags & 4) ? "1W" : "  ";
+    snprintf(b, 21, "%s %s U%2u.%u %s", o, u, c / 10, c % 10, st);
     char* lines[2] = { a, b };
     for (uint8_t k = 0; k < 2; k++) {        // 20글자로 채운다
         char* p = lines[k];
@@ -372,11 +373,6 @@ void wideLine(char* out, uint8_t num, pct_t p, const WideSlots& s, bool selected
     out[7] = (char)('0' + p % 10);
 }
 
-const char* autoState(int16_t predicted, int16_t setT, int16_t deadband) {
-    if (predicted > setT + deadband) return "OP";
-    if (predicted < setT - deadband) return "CL";
-    return "HD";
-}
 
 void waitSecs3(char* out, uint16_t s) {
     if (s > 999) s = 999;

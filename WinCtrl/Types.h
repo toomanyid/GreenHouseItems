@@ -92,13 +92,15 @@ struct WindowSettings {
 struct TempSettings {
     bool     sensorAuto;   // 온도 센서 사용: 자동 / 끔
     int16_t  setT;         // 설정 온도 (0.1도)
+    // 아래 7개는 옛 온도제어(app_TempControl, 2026-12-04에 지움)의 값. 저장 모양을 지키려고 남겨 두고 쓰지 않는다.
+    // deadband만 개발 빌드의 10분 성적(밴드 안 %)에 쓴다
     int16_t  deadband;     // 불감대 (0.1도)
-    uint16_t periodS;      // 판단 주기 (초)
-    cs_t     step;         // 한 단계
-    cs_t     stepAdd;      // 단계 증가량 (0 = 끔)
-    cs_t     stepMax;      // 최대 단계
-    uint8_t  slopeMin;     // 기울기 구간 (분)
-    uint8_t  aheadMin;     // 내다보는 시간 (분, 0 = 끔)
+    uint16_t periodS;      // (안 씀) 판단 주기 (초)
+    cs_t     step;         // (안 씀) 한 단계
+    cs_t     stepAdd;      // (안 씀) 단계 증가량
+    cs_t     stepMax;      // (안 씀) 최대 단계
+    uint8_t  slopeMin;     // (안 씀) 기울기 구간 (분)
+    uint8_t  aheadMin;     // (안 씀) 내다보는 시간 (분)
     int16_t  t4;           // 4mA 온도 (0.1도)
     int16_t  t20;          // 20mA 온도
     int16_t  offset;       // 온도 보정값
@@ -163,21 +165,15 @@ struct TempStatus {
     bool     found;        // 전원 켤 때 감지 (설정 끔이면 false)
     bool     valid;        // 지금 값이 유효한지
     int16_t  temp;         // 현재 온도 (0.1도)
-    int16_t  predicted;    // 예측 온도
-    int16_t  slope;        // 변화 속도 (분당 0.01도)
     uint16_t nextS;        // 다음 판단까지 남은 초 (화면 표시용)
     bool     paused;       // 설정 메뉴나 수동 때문에 멈춤
     bool     manual;       // 수동 (위치 항목을 고름)
-    uint16_t periodS;      // 지금 쓰는 판단 주기 (기울기가 급하면 줄어듦, 2026-12-02)
-    uint16_t respS;        // 반응 시간 추정 (0 = 아직 모름)
-    uint16_t respLastS;    // 마지막 측정
-    uint16_t respCount;    // 측정 횟수 (켠 뒤)
-    int8_t   trend;        // 온도 흐름 +1 오름, -1 내림, 0 모름
-    uint16_t revCount;     // 흐름 역전 횟수 (켠 뒤)
-    bool     revHeld;      // 마지막 역전: 참 = 우리 효과라 기다림, 거짓 = 바깥 변화(아직 아무것도 안 함)
-    int32_t  gain;         // 효과의 세기: 1초 움직일 때 기울기가 바뀌는 양 (분당 0.0001도, 0 = 모름)
-    uint16_t gainCount;    // 효과 측정 횟수 (켠 뒤)
-    bool     settling;     // 지난 움직임의 효과를 기다리는 중
+    // 하우스 모형 온도제어 (2026-12-04): 마지막 10초 단계와 판단 (TempRec과 같은 단위)
+    int16_t  alpha;        // α̂ × 1000
+    uint16_t b;            // b̂ × 10000
+    int16_t  q;            // Q* × 1000 (℃/분)
+    uint16_t uCmd;         // 개도 명령 × 1000 (두 창 평균)
+    uint8_t  flags;        // TempRec.flags
 };
 
 // 제어 쪽에서 생긴 에러를 화면 태스크가 에러 저장에 넣도록 넘기는 고리

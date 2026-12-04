@@ -3,11 +3,11 @@
 #include "Types.h"
 #include "ctl_Window.h"
 #include "ctl_Safety.h"
-#include "app_TempControl.h"
+#include "app_TempRegulator.h"
 
 // ============================================================
 //  3층: 조정. 얼럿과 잡을 받아 창에 넘기고, 창 2개와 MC,
-//  비상정지, 온도제어를 한 주기씩 진행한다.
+//  비상정지, 온도제어(하우스 모형, app_TempRegulator)를 한 주기씩 진행한다.
 //  하드웨어를 부르지 않는다. app_ControlTask가 잰 값을 넘기고 출력을 건다.
 // ============================================================
 
@@ -19,6 +19,7 @@ struct ControlInputs {
     int32_t     relayMv;        // MC 뒤 24V 쪽 전압
     int32_t     estopMv;        // 비상 버튼 뒤 24V 쪽 전압
     int32_t     tempUa;         // 온도 센서 전류 (µA)
+    uint32_t    clockS;         // RTC 초 (화면 태스크가 알려 줌, 0 = 시계 없음)
 };
 
 struct ControlOutputs {
@@ -49,6 +50,8 @@ public:
     // 경고일 뿐 운전은 막지 않는다 (스펙 6절, 2026-11-28)
     bool relayFault() const { return _s.relayUse && _relay.warned(); }
     const Window& window(uint8_t i) const { return _w[i]; }
+    // 온도제어의 10초 기록 (새 것이 있으면 true, 한 번만). 화면 태스크가 플래시에 남긴다
+    bool takeTempRec(TempRec& r);
 
 private:
     void bootStep(const ControlInputs& in);
@@ -58,7 +61,9 @@ private:
     Settings    _s = {};
     Window      _w[2];
     RelayControl _relay;
-    TempControl _temp;
+    TempRegulator _temp;
+    uint8_t     _month = 0;
+    uint32_t    _nowMs = 0;          // 온도제어에 평년값을 넣은 달 (0 = 아직 시계 모름)
     HoldFilter  _estop;
 
     uint32_t    _startMs = 0;

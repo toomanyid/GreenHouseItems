@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "Types.h"
+#include "app_TempRegulator.h"
 
 // ============================================================
 //  3층: 제어 태스크 (코어 1, 10ms 고정 주기).
@@ -22,4 +23,11 @@ namespace ControlTask {
 
     // 미확인 에러가 있는지 (화면 태스크가 매 주기). 상태 LED를 빠르게 깜빡이는 데 쓴다
     void setUnackedError(bool on);
+
+    // RTC 시각 (화면 태스크가 1초마다). 0 = 시계 없음. 온도제어(해의 고도)가 쓴다
+    void setClock(uint32_t clockS);
+    // 온도제어의 10초 기록을 하나 꺼낸다 (화면 태스크가 플래시에 남긴다). 없으면 false.
+    // 64건(약 10분)까지 모아 둔다. 넘치면 가장 오래된 것을 버리고 dropped를 늘린다
+    bool popTempRec(TempRec& r);
+    uint32_t tempRecDropped();
 }

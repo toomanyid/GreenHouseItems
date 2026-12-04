@@ -141,35 +141,7 @@ const int32_t  TEMP_SENSE_OHM        = 120;   // 4mA 0.48V, 20mA 2.4V
 const int32_t  TEMP_PRESENT_UA       = 2000;  // 2mA 이상이면 "있음" (임시)
 const int32_t  TEMP_OVER_UA          = 21000; // 21mA를 넘으면 이상 (임시)
 const uint32_t TEMP_LOSS_MS          = 1000;  // 끊김이 이 시간 이어지면 끊김으로 봄
-const uint32_t TEMP_LOG_MS           = 10000; // 온도 기록 간격
-const uint16_t TEMP_LOG_SIZE         = 180;   // 기울기 구간 최대 30분 / 10초
-// 온도 흐름과 반응 시간 (스펙 9절, 2026-11-28, 모두 임시)
-const int16_t  TEMP_TREND_SLOPE      = 5;     // 기울기가 분당 0.05도 이상이면 오름/내림으로 본다
-const uint32_t TEMP_TREND_HOLD_MS    = 60000; // 그 방향이 1분 이어져야 흐름이 바뀐 것으로 본다
-const uint32_t TEMP_RESP_MAX_MS      = 900000;   // 창을 움직이고 15분 안에 반응이 없으면 그 측정은 버림
-const uint8_t  TEMP_RESP_KEEP        = 3;        // 최근 측정 몇 개로 반응 시간을 정하나
-const uint32_t TEMP_RESP_EXPIRE_MS   = 7200000;  // 2시간 지난 측정은 버림 (그날 그때의 바람을 따라가게)
-const uint8_t  TEMP_PERIOD_RATE_X10  = 12;       // (꺼 둠) 판단 주기 = 반응 시간 × 1.2
-const uint16_t TEMP_PERIOD_MIN_S     = 30;       // (꺼 둠) 판단 주기를 이보다 짧게 줄이지 않음
-const bool     TEMP_PERIOD_ADAPT     = false;    // 반응 시간으로 주기 줄이기: 모형에서 나빠서 끔 (2026-11-28)
-// 효과의 세기로 한 단계 크기 정하기 (2026-11-28, 시험)
-const int16_t  TEMP_EFFECT_SLOPE     = 5;        // 움직인 뒤 기울기가 노린 쪽으로 분당 0.05도 이상 바뀌면 효과가 난 것
-const int16_t  TEMP_EFFECT_STABLE    = 2;        // 한 주기 동안 기울기가 이보다 덜 바뀌면 효과가 다 나타난 것
-const uint32_t TEMP_EFFECT_MIN_MS    = 60000;    // 움직이고 적어도 1분은 지나야 효과를 잰다
-const uint32_t TEMP_EFFECT_WAIT_MS   = 300000;   // 5분 안에 효과가 다 나오지 않으면 더 기다리지 않는다 (2026-12-02, 10분에서)
-// 효과가 오는 방향 보기 (2026-12-02, 시험): 한 번 움직인 효과는 3분이면 끝난다(사용자 관찰).
-// 3분 뒤에도 기울기가 노린 쪽으로 꺾이고 있지 않으면 5분을 다 기다리지 않고 다시 판단한다
-const uint32_t TEMP_EFFECT_CHECK_MS  = 180000;   // 움직이고 이만큼 지나면 꺾이는 방향을 본다
-const uint32_t TEMP_EFFECT_CMP_MS    = 120000;   // 지금 기울기를 이만큼 전 기울기와 비교
-const int16_t  TEMP_EFFECT_TURN      = 2;        // 비교 동안 노린 쪽으로 분당 0.02도 이상 꺾였으면 효과가 오는 중
-// 기울기가 급하면 빨리 판단한다 (2026-12-02, 시험): 기울기 크기가 LO에서 HI로 갈수록
-// 판단 주기는 설정값에서 FAST_PERIOD로, 방향 보기 시작은 CHECK에서 FAST_CHECK로 직선으로 줄인다
-const int16_t  TEMP_FAST_SLOPE_LO    = 10;       // 분당 0.1도까지는 그대로
-const int16_t  TEMP_FAST_SLOPE_HI    = 30;       // 분당 0.3도부터 가장 빠르게
-const uint32_t TEMP_FAST_PERIOD_MS   = 30000;    // 가장 짧은 판단 주기 (설정값이 더 짧으면 설정값)
-const uint32_t TEMP_FAST_CHECK_MS    = 120000;   // 가장 이른 방향 보기 시작
-const uint16_t TEMP_HORIZON_MIN      = 10;       // 이 시간 안에 설정 온도로 돌아오는 흐름을 목표로 한다
-const uint8_t  TEMP_GAIN_KEEP        = 3;        // 최근 측정 몇 개로 효과의 세기를 정하나 (가운데값)
+// 옛 온도제어(app_TempControl)의 값들은 2026-12-04에 지웠다. 온도제어 값은 app_TempEstimator.h, app_TempRegulator.h
 
 // ============================================================
 //  워치독, 에러 저장

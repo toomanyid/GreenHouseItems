@@ -27,6 +27,14 @@ Status      s_work;            // 제어 태스크가 채우는 쪽
 Settings    s_pending;         // 화면 태스크가 넘긴 새 설정 (뮤텍스로 보호)
 uint8_t     s_pendTimes = 0, s_pendCal = 0;
 
+// 온도제어 10초 기록 고리 (상태 뮤텍스로 보호)
+const uint8_t REC_RING = 64;
+TempRec     s_recs[REC_RING];
+uint8_t     s_recHead = 0, s_recN = 0;
+uint32_t    s_recDropped = 0;
+// RTC 시각: 화면 태스크가 넣은 때의 millis와 함께 (상태 뮤텍스로 보호)
+uint32_t    s_clockS = 0, s_clockMs = 0;
+
 Dispatcher  s_disp;
 HomeSensor  s_sensor[2];
 MotorDriver s_motor[2];
@@ -50,6 +58,7 @@ void setupWatchdog() {
 void controlLoop(void*) {
     setupWatchdog();
     TickType_t last = xTaskGetTickCount();
+    uint32_t clockS = 0, clockMs = 0;          // 상태 복사 때 받아 둔 RTC 시각
     for (;;) {
         uint32_t now = millis();
 
@@ -76,6 +85,7 @@ void controlLoop(void*) {
         in.relayMv = s_relay.relayMv();
         in.estopMv = s_relay.estopMv();
         in.tempUa = s_temp.readUa();
+        in.clockS = clockS ? clockS + (now - clockMs) / 1000 : 0;
 
         ControlOutputs out = s_disp.step(in);
         for (uint8_t i = 0; i < 2; i++) s_motor[i].drive(out.dir[i], out.duty[i], now);
@@ -103,8 +113,16 @@ void controlLoop(void*) {
 
         // 4. 상태 복사본과 워치독
         s_disp.fillStatus(s_work);
-        if (xSemaphoreTake(s_statusMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+        TempRec rec;
+        bool haveRec = s_disp.takeTempRec(rec);
+        if (xSemaphoreTake(s_statusMutex, haveRec ? portMAX_DELAY : pdMS_TO_TICKS(2)) == pdTRUE) {
             memcpy(&s_status, &s_work, sizeof(Status));
+            if (haveRec) {
+                if (s_recN == REC_RING) { s_recHead = (uint8_t)((s_recHead + 1) % REC_RING); s_recN--; s_recDropped++; }
+                s_recs[(s_recHead + s_recN) % REC_RING] = rec;
+                s_recN++;
+            }
+            clockS = s_clockS; clockMs = s_clockMs;
             xSemaphoreGive(s_statusMutex);
         }
         esp_task_wdt_reset();
@@ -165,6 +183,30 @@ bool sendSettings(const Settings& s, uint8_t timesMask, uint8_t calMask) {
 }
 
 void setUnackedError(bool on) { s_unacked = on; }
+
+void setClock(uint32_t clockS) {
+    if (!s_statusMutex) return;
+    xSemaphoreTake(s_statusMutex, portMAX_DELAY);
+    s_clockS = clockS;
+    s_clockMs = millis();
+    xSemaphoreGive(s_statusMutex);
+}
+
+bool popTempRec(TempRec& r) {
+    if (!s_statusMutex) return false;
+    bool ok = false;
+    xSemaphoreTake(s_statusMutex, portMAX_DELAY);
+    if (s_recN) {
+        r = s_recs[s_recHead];
+        s_recHead = (uint8_t)((s_recHead + 1) % REC_RING);
+        s_recN--;
+        ok = true;
+    }
+    xSemaphoreGive(s_statusMutex);
+    return ok;
+}
+
+uint32_t tempRecDropped() { return s_recDropped; }
 
 void getStatus(Status& out) {
     xSemaphoreTake(s_statusMutex, portMAX_DELAY);
