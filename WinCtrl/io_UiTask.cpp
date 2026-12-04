@@ -886,8 +886,8 @@ bool Ui::serialCommand(const char* line) {
             Serial.printf(",");  printFixed(r.slope, 100);
             Serial.printf(",%lu,", (unsigned long)r.gain10 * 10);
             printFixed(r.alpha, 1000);  Serial.printf(",");
-            printFixed(r.b, 1000);      Serial.printf(",");
-            printFixed(r.sigmaB, 1000); Serial.printf(",");
+            printFixed(r.b, 10000);     Serial.printf(",");
+            printFixed(r.sigmaB, 10000); Serial.printf(",");
             printFixed(r.beta, 100);    Serial.printf(",");
             printFixed(r.d, 10000);     Serial.printf(",");
             printFixed(r.q, 1000);      Serial.printf(",");

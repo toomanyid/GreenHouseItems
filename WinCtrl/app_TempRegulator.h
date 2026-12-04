@@ -35,7 +35,7 @@ struct TrParams {
     uint8_t emgSteps = 3;            // 30초 = 10초 × 3
     uint32_t sunsetLeadS = 7200;     // 해 지기 2시간 전부터 최대 개도를 낮춘다
     float closeBelow = 0.5f;         // 개도 0에서도 설정 − 이만큼 아래면 완전히 닫는다(CLOSE)
-    float bOneOn = 1.8f, bOneOff = 1.4f;   // b̂가 이 위면 한 창, 이 아래로 오면 두 창
+    float bOneOn = 0.1f, bOneOff = 0.07f;  // b̂가 이 위면 한 창, 이 아래로 오면 두 창 (바람 없는 b 0.02의 5배. 2026-12-04 기록에서 b̂가 0.07까지 흔들림)
     uint8_t oneWin = 0;              // 한 창일 때 먼저 여는 창
     float fbStep = 0.1f;             // 단순 규칙: 한 번에 여는 양 (닫기는 2배)
     float fbHigh = 2.0f;
@@ -61,7 +61,7 @@ public:
     // 정수로 바꾼 지금 값 (30초 원본 기록용). float를 이 파일 밖으로 내보내지 않는다
     struct Snap {
         int16_t  alpha;      // × 1000
-        uint16_t b, sigmaB;  // × 1000
+        uint16_t b, sigmaB;  // × 10000 (2026-12-04, b가 0.02 근처라)
         int16_t  beta;       // × 100
         int16_t  d;          // × 10000
         int16_t  q;          // × 1000

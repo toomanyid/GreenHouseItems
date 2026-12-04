@@ -214,8 +214,8 @@ static uint16_t u16(float v) { return (uint16_t)lroundf(clampf(v, 0, 65535)); }
 TempRegulator::Snap TempRegulator::snap() const {
     Snap s;
     s.alpha = s16(_est.alpha() * 1000);
-    s.b = u16(_est.b() * 1000);
-    s.sigmaB = u16(_est.sigmaB() * 1000);
+    s.b = u16(_est.b() * 10000);
+    s.sigmaB = u16(_est.sigmaB() * 10000);
     s.beta = s16(_est.beta() * 100);
     s.d = s16(_est.d() * 10000);
     s.q = s16(_log.Q * 1000);

@@ -20,7 +20,7 @@ void TempEstimator::begin(const TmParams& p, float T0, float beta0, float gamma)
     _gamma = gamma;
     _x[0] = T0; _x[1] = p.alpha0; _x[2] = p.b0; _x[3] = beta0; _x[4] = p.d0;
     for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) _cov[i][j] = 0;
-    _cov[0][0] = 0.25f; _cov[1][1] = 0.1f; _cov[2][2] = 0.25f; _cov[3][3] = p.betaVar0; _cov[4][4] = 0.004f;
+    _cov[0][0] = 0.25f; _cov[1][1] = 0.1f; _cov[2][2] = p.bVar0; _cov[3][3] = p.betaVar0; _cov[4][4] = 0.004f;
     _innov = 0; _healthy = true; _bad = 0; _night = false;
 }
 

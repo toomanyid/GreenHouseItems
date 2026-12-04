@@ -10,6 +10,10 @@
 //   남은 저온은 거의 구름 때 창을 다 닫은 채 생긴 것 (창으로 막을 수 없음)
 //   값 고르기: 여유 0.5→1.0, Kp 0.3→0.2, 불감대 0.01→0.015, 적분 한계 0.3→1.0, qBeta 0.01→0.001, qB 0.01→0.03
 //   이 모형에서는 두 창 효과가 평균 개도로만 정해져서 한 창 기능의 이득이 보이지 않는다.
+// 2026-12-04: 하우스 크기를 시험 하우스 기록에 맞춤 (BK, UA 0.02), 12월 시나리오 7, 8 추가.
+//   이 크기에서는 4월(1~6) 낮에 창을 다 열어도 설정을 넘는다 (그 하우스가 측창만으로 식힐 수 있는 한계).
+//   7 (12/04 같은 날): 새 밴드 안 82%, 저온 48분(열린 채 0), 동작 67, 모터 498초 / dev 78%, 60분(12), 17, 313초
+//   8 (구름 + 바람): 설정까지 오르지 않아 둘 다 창을 열지 않음
 //   C, UA 하루 보정은 이 모형에서 동작하지 않았고, 틀린 값이 들어가면 나빠져서 고정했다 (2026-12-03).
 //   제어기의 C, UA를 틀리게 넣은 결과: C 2.5 → 밴드 안 70%, C 0.4 → 모터 1101초, UA 0.02 → 72%
 #include <cstdio>
@@ -47,6 +51,8 @@ static const Scenario SC[] = {
     { "4 바람 + 구름",      { 2026, 4, 20, 0, 0, 0 }, 1, 14, 6, 25, true,  true,  0.9, 12, -1 },
     { "5 겨울",             { 2026, 1, 15, 0, 0, 0 }, 1,  1, 5, 10, true,  false, 0.9, -2, -1 },
     { "6 5일 (3일째 C×1.5)",{ 2026, 4, 20, 0, 0, 0 }, 5, 14, 6, 25, true,  true,  0.9, 12,  2 },
+    { "7 12월 맑음 바람 없음",{ 2026, 12, 4, 0, 0, 0 }, 1,  4, 4, 25, false, false, 0.9, 0.2, -1 },
+    { "8 12월 구름 + 바람",  { 2026, 12, 4, 0, 0, 0 }, 1,  4, 4, 25, true,  true,  0.9, 0.2, -1 },
 };
 static const int NSC = sizeof(SC) / sizeof(SC[0]);
 
@@ -88,7 +94,10 @@ struct OldCtl {
     const TempRegulator* reg() const { return nullptr; }
 };
 
-static double mixLagS = 20, sensLagS = 20;   // 섞임 지연(창 → 효과), 센서 지연 (1차, 초)
+static double mixLagS = 20, sensLagS = 20;
+// 하우스 크기: 2026-12-04 시험 하우스 기록에 맞춤 (UA 0.018, 바람 없는 b 0.02). 사양 크기의 b 값에 BK를 곱한다.
+// 참 UA는 제어기 값(0.018)보다 10% 크게 둔다 (전에 0.06 대 0.05)
+static const double BK = 0.02 / 0.9;   // 섞임 지연(창 → 효과), 센서 지연 (1차, 초)
 
 template <class Ctl>
 Res run(const Scenario& sc, unsigned seed, FILE* csv) {
@@ -99,7 +108,7 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
     for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::CLOSED; v[i].pos = 0; v[i].home = 1000; v[i].limit = 15000; tgt[i] = 0; }
     const uint32_t t0 = Clock::toSeconds(sc.start);
     const uint32_t total = sc.days * 86400u;
-    double C = 1.0, UA = 0.06;
+    double C = 1.0, UA = 0.02;
     double beta = sc.beta, toutN = 0;
     double alpha = sc.clouds ? 1.0 : 1.0, alphaTgt = 1.0; double dwell = 0;
     double bN = 0, uMix = 0;
@@ -107,13 +116,13 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
     Res res;
     bool segOn = false; uint32_t segDay = 0xFFFFFFFF;
     // 날마다 날씨를 조금 바꾼다 (5일 시나리오)
-    bool clouds = sc.clouds, windy = sc.windy; double bCalm = sc.bCalm;
+    bool clouds = sc.clouds, windy = sc.windy; double bCalm = sc.bCalm * BK;
     for (uint32_t e = 0; e < total; e++) {
         uint32_t clk = t0 + e;
         double h = (clk % 86400) / 3600.0;
         uint32_t day = e / 86400;
         if (sc.days > 1 && e % 86400 == 0) {
-            clouds = rng.uni() < 0.6; windy = rng.uni() < 0.5; bCalm = 0.5 + 0.6 * rng.uni();
+            clouds = rng.uni() < 0.6; windy = rng.uni() < 0.5; bCalm = (0.5 + 0.6 * rng.uni()) * BK;
             beta = sc.beta + 4 * (rng.uni() - 0.5);
         }
         if (sc.cChangeDay >= 0 && (int)day >= sc.cChangeDay) C = 1.5;
@@ -124,9 +133,9 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
             alpha += (alphaTgt - alpha) / 60.0;
         } else alpha = 1.0;
         // 바람: 평상시 bCalm, 센 날은 1.5 → 3.0 으로 오르고 2분 출렁임(±30%)
-        double bMean = windy ? 1.5 + 1.5 * fmin(1.0, fmax(0.0, (h - 8) / 8)) : bCalm;
+        double bMean = windy ? (1.5 + 1.5 * fmin(1.0, fmax(0.0, (h - 8) / 8))) * BK : bCalm;
         bN += -bN / 120.0 + (windy ? 0.3 : 0.08) * sqrt(2 / 120.0) * rng.gauss();
-        double b = fmin(4.0, fmax(0.2, bMean * (1 + bN)));
+        double b = fmin(4.0 * BK, fmax(0.2 * BK, bMean * (1 + bN)));
         // 외기
         beta += 0.3 / sqrt(3600.0) * rng.gauss() / 60;   // 아주 느린 흐름
         toutN += -toutN / 600.0 + 0.5 * sqrt(2 / 600.0) * rng.gauss();

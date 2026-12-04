@@ -17,14 +17,16 @@
 struct TmParams {
     // 위치 (설정 값이 될 것. 기본: 한국 중부)
     float latDeg = 36.5f, lonDeg = 127.5f, tzH = 9.0f;
-    // 고정 값 (C = 1 정규화, UA: 창을 닫았을 때 τ ≈ 20분)
-    float C = 1.0f, UA = 0.05f;
+    // 고정 값 (C = 1 정규화). UA, b, α는 2026-12-04 시험 하우스 기록(맑음, 바람 거의 없음)에 맞춘 값
+    // (사양 처음 값: UA 0.05, b 0.9 / 0.2~4, α 0.5. 기록에 맞추면 UA 0.017~0.019, b 0.018~0.021, α 0.8~0.9)
+    float C = 1.0f, UA = 0.018f;    // 창을 닫았을 때 τ ≈ 55분
     // 처음 값
-    float b0 = 0.9f, alpha0 = 0.5f, d0 = 0.0f;
-    // 상·하한
-    float bMin = 0.2f, bMax = 4.0f, alphaMax = 1.5f, dMax = 0.3f, betaMin = -25.0f, betaMax = 40.0f;
-    // 프로세스 노이즈 (분당 분산)
-    float qT = 0.002f, qAlpha = 0.02f, qB = 0.03f, qBeta = 0.001f, qD = 0.00005f;
+    float b0 = 0.02f, alpha0 = 0.9f, d0 = 0.0f;
+    // 상·하한 (b: 바람 없는 값의 1/4 ~ 10배)
+    float bMin = 0.005f, bMax = 0.2f, alphaMax = 1.5f, dMax = 0.3f, betaMin = -25.0f, betaMax = 40.0f;
+    // 프로세스 노이즈 (분당 분산). qB와 b 처음 분산은 b 크기(사양의 약 1/45)에 맞춰 줄였다
+    float qT = 0.002f, qAlpha = 0.02f, qB = 0.000015f, qBeta = 0.001f, qD = 0.00005f;
+    float bVar0 = 0.00012f;         // b 처음 불확실성 (σ ≈ 0.011)
     float betaVar0 = 9.0f;          // β 처음 불확실성 (℃²)
     float rMeas = 0.0025f;          // 10초 평균 온도의 측정 분산 (0.05℃²)
     float uMinB = 0.02f;            // 이 개도 아래면 b를 고치지 않는다

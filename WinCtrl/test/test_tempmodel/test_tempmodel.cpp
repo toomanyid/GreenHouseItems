@@ -29,15 +29,15 @@ static void test_estimator_finds_b() {
     TmParams p;
     TempEstimator e;
     e.begin(p, 25, 15, 0);
-    double T = 25, a = 0.8, b = 1.6, out = 15, S = 0.8;
+    double T = 25, a = 0.8, b = 0.036, out = 15, S = 0.8;    // b: 바람 없는 값(0.02)의 약 2배
     for (int k = 0; k < 6 * 180; k++) {                       // 10초 × 3시간
         double u = (k / 60) % 2 ? 0.3 : 0.1;                   // 10분마다 0.1 ↔ 0.3
-        for (int s = 0; s < 10; s++) T += (a * S - (0.05 + b * u) * (T - out)) / 60.0;
+        for (int s = 0; s < 10; s++) T += (a * S - (0.018 + b * u) * (T - out)) / 60.0;
         e.step(1.0f / 6, (float)T, (float)u, (float)S, 12);
     }
     CHECK(e.healthy());
     CHECK(fabsf(e.T() - (float)T) < 0.2f);
-    CHECK(e.b() > 1.2f && e.b() < 2.0f);
+    CHECK(e.b() > 0.027f && e.b() < 0.045f);
 }
 
 struct Rig {
@@ -133,7 +133,7 @@ static void test_snap_and_climate() {
     TempRegulator::Snap m = g.r.snap();
     CHECK(m.flags & 1);
     CHECK(m.flags & 8);                                        // 밤
-    CHECK(m.b == 900 && m.alpha == 0);                         // 밤에는 α = 0, b는 처음 값 그대로
+    CHECK(m.b == 200 && m.alpha == 0);   // b 처음 값 0.02 × 10000                         // 밤에는 α = 0, b는 처음 값 그대로
     CHECK(m.uCmd == 0);
 }
 
