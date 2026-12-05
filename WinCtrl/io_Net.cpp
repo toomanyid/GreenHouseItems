@@ -7,12 +7,18 @@
 #include <esp_wps.h>
 #include <esp_ota_ops.h>
 #include <string.h>
+#include <stdlib.h>
+#include <errno.h>
 #include "io_Net.h"
 #include "io_NetRules.h"
 #include "config.h"
 
 using NetRules::TgAct;
 using NetRules::TgMsg;
+
+// Arduino 코어는 켜자마자 새 펌웨어를 정상으로 표시한다. 그러지 않게 하고 Net이 텔레그램 통신 뒤에 표시한다 (2026-12-05).
+// 시리얼로 올린 펌웨어는 시험 상태가 아니라 상관없다
+extern "C" bool verifyRollbackLater() { return true; }
 
 namespace Net {
 
@@ -44,7 +50,9 @@ static const char* CA_G2 =
 "-----END CERTIFICATE-----\n";
 
 static const uint32_t POLL_S = 20;               // 텔레그램 롱 폴링
-static const uint32_t RECONNECT_MS = 30000;      // 이만큼 끊겨 있으면 다시 연결을 건다
+static const uint32_t RECONNECT_MS = 30000;
+static const uint32_t OTA_STALL_MS = 20000;      // 업데이트 받는 중 이만큼 아무것도 안 오면 끊고 이어 받기
+static const uint8_t  OTA_TRIES = 8;             // 이어 받기까지 합친 시도 횟수      // 이만큼 끊겨 있으면 다시 연결을 건다
 
 // 화면 태스크와 나누는 값 (s_mx로 지킴)
 static SemaphoreHandle_t s_mx = nullptr;
@@ -55,6 +63,22 @@ static char     s_status[400] = {};
 static bool     s_reqConnect = false, s_reqForget = false, s_reqWps = false;
 static char     s_reqSsid[33] = {}, s_reqPass[65] = {};
 static volatile bool s_restart = false;
+// 화면 태스크에 맡긴 텔레그램 명령 (2026-12-05)
+enum class CmdSt : uint8_t { NONE, ASKED, TAKEN, DONE };
+static CmdSt    s_cmdSt = CmdSt::NONE;
+static char     s_cmdLine[64] = {};
+static char*    s_rep = nullptr;
+static size_t   s_repLen = 0;
+static bool     s_repCut = false;
+static const uint32_t CMD_WAIT_MS = 180000;      // raw 72시간도 이 안에 만든다
+static const size_t   MSG_MAX = 3500;
+static const size_t   DOC_CHUNK = 1024;           // 파일 보내기: 한 번에 이만큼
+static const uint32_t DOC_PACE_MS = 600;          // 그 사이 쉼 (약 1.7KB/s, 받기가 1~2KB/s인 속도 제한 LTE에 맞춤)
+// 보낼 알림 (2026-12-05)
+static const uint8_t  NOTIFY_MAX = 8;
+static char     s_note[NOTIFY_MAX][160];
+static uint8_t  s_noteHead = 0, s_noteCount = 0;
+static uint16_t s_noteLost = 0;            // 이보다 긴 답은 파일로 (텔레그램 메시지는 4096자까지)
 // 네트워크 태스크와 와이파이 이벤트만 쓰는 값
 static volatile bool s_wpsActive = false;
 static int64_t  s_offset = 0;
@@ -62,6 +86,20 @@ static uint32_t s_downSince = 0;
 // 업데이트 뒤 다시 켜졌는지 (소프트웨어 재시작에도 남는 메모리)
 RTC_NOINIT_ATTR static uint32_t s_otaMark;
 static const uint32_t OTA_MARK = 0x07A0D0E1;
+// 업데이트 뒤 시험 (2026-12-05 사용자 결정): 텔레그램으로 받은 펌웨어는 켜진 뒤 텔레그램 서버와 한 번 통신해야 정상으로
+// 표시한다. 그 전에 죽어서 다시 켜지거나 TRIAL_MS 안에 붙지 못하면 다시 켜서 부트로더가 이전 펌웨어로 돌아가게 한다.
+// 보드가 멀리 있어 텔레그램 말고는 고칠 길이 없다
+// 부트로더 되돌리기(PENDING_VERIFY)가 이 보드에서 켜져 있는지 모르므로 펌웨어도 스스로 한다 (둘 다 있어도 된다):
+// 받기에 성공하면 지금 칸 주소를 RTC 메모리에 남기고, 새 펌웨어는 켤 때마다 횟수를 센다. TRIAL_BOOTS번 넘게 다시 켜지거나
+// TRIAL_MS가 지나도록 텔레그램에 못 붙으면 부팅 칸을 이전 것으로 돌리고 다시 켠다. RTC 메모리는 전원이 꺼지면 사라지므로
+// 그때는 시험을 잊고 새 펌웨어가 그대로 남는다
+static const uint32_t TRIAL_MS = 10UL * 60 * 1000;
+static const uint8_t  TRIAL_BOOTS = 3;
+static const uint32_t TRIAL_MAGIC = 0x7A1A1C0D, ROLLED_MAGIC = 0x0B0CBAC7;
+RTC_NOINIT_ATTR static uint32_t s_trialMagic, s_trialBoots, s_prevAddr, s_rolledMagic;
+static volatile bool s_trial = false;             // 이 펌웨어가 시험 중
+static bool     s_pendingVerify = false;          // 부트로더 되돌리기가 있으면 이것도 (ESP_OTA_IMG_PENDING_VERIFY)
+static bool     s_rolledBack = false;             // 이번에 켜진 것이 되돌린 이전 펌웨어
 
 struct Lock {                                     // begin 전에는 잠그지 않는다 (아직 태스크가 없음)
     Lock() { if (s_mx) xSemaphoreTake(s_mx, portMAX_DELAY); }
@@ -140,14 +178,129 @@ static String api(const char* token, const char* method) {
     return String("https://api.telegram.org/bot") + token + "/" + method;
 }
 
-static void send(NetworkClientSecure& cli, const char* token, int64_t chat, const char* text) {
-    static char enc[1400];
-    NetRules::urlEncode(text, enc, sizeof(enc));
-    char id[24];
-    snprintf(id, sizeof(id), "%lld", (long long)chat);
-    String body;
-    int code = httpGet(cli, api(token, "sendMessage") + "?chat_id=" + id + "&text=" + enc, body, 15000);
+static bool send(NetworkClientSecure& cli, const char* token, int64_t chat, const char* text) {
+    // 본문(POST)으로 보낸다: 명령 답은 URL에 넣기에 길다 (2026-12-05)
+    size_t tl = strlen(text);
+    if (tl > MSG_MAX) tl = MSG_MAX;
+    size_t n = tl * 3 + 48;
+    char* form = (char*)malloc(n);
+    if (!form) { Serial.println("[net] telegram send: no memory"); return false; }
+    int k = snprintf(form, n, "chat_id=%lld&text=", (long long)chat);
+    char* t = (char*)malloc(tl + 1);
+    if (!t) { free(form); return false; }
+    memcpy(t, text, tl);
+    t[tl] = 0;
+    NetRules::urlEncode(t, form + k, n - (size_t)k);
+    free(t);
+    HTTPClient http;
+    http.setTimeout(15000);
+    http.setConnectTimeout(10000);
+    int code = -1;
+    if (http.begin(cli, api(token, "sendMessage"))) {
+        http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+        code = http.POST((uint8_t*)form, strlen(form));
+        http.end();
+    }
+    free(form);
     if (code != 200) Serial.printf("[net] telegram send failed (%d)\n", code);
+    return code == 200;
+}
+
+// 시험 중인 펌웨어를 정상으로 표시한다 (텔레그램과 통신이 된 뒤)
+static void trialPassed() {
+    if (!s_trial) return;
+    if (s_pendingVerify) esp_ota_mark_app_valid_cancel_rollback();
+    s_trialMagic = 0;
+    s_trial = false;
+    Serial.println("[net] new firmware reached telegram: trial passed");
+}
+
+// 부팅 칸을 업데이트 전 것으로 돌린다. 성공하면 true (다시 켜는 것은 부르는 쪽)
+static bool rollBack() {
+    s_trialMagic = 0;
+    s_trial = false;
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+    const esp_partition_t* prev = nullptr;
+    for (; it; it = esp_partition_next(it)) {
+        const esp_partition_t* p = esp_partition_get(it);
+        if (p->address == s_prevAddr) { prev = p; break; }
+    }
+    if (it) esp_partition_iterator_release(it);
+    esp_err_t e = prev ? esp_ota_set_boot_partition(prev) : ESP_FAIL;
+    Serial.printf("[net] trial failed: boot partition back to 0x%lx (%s)\n", (unsigned long)s_prevAddr, e == ESP_OK ? "ok" : "FAILED");
+    // 이전 칸을 모르더라도(받은 쪽이 이 코드 전 펌웨어) 부트로더가 시험 중(PENDING_VERIFY)이면 다시 켜기만 해도 되돌린다
+    if (e != ESP_OK && !s_pendingVerify) return false;
+    s_rolledMagic = ROLLED_MAGIC;
+    s_otaMark = OTA_MARK;                         // 되돌린 펌웨어가 켜진 뒤 알리게
+    return true;
+}
+
+// 파일로 보낸다 (multipart, 길이를 미리 알아 한 번에 흘려 보냄). raw CSV나 긴 답 (2026-12-05)
+static bool sendDocOnce(NetworkClientSecure& cli, const char* token, int64_t chat, const char* name,
+                        const char* data, size_t len, const char* caption, char* why, size_t wn) {
+    uint32_t t0 = millis();
+    static const char* B = "winctrl7d1f0c";
+    char head[512], tail[32];
+    int hn = snprintf(head, sizeof(head),
+        "--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%lld\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n%s\r\n"
+        "--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+        "Content-Type: text/plain\r\n\r\n", B, (long long)chat, B, caption, B, name);
+    int tn = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", B);
+    if (hn <= 0 || hn >= (int)sizeof(head)) { snprintf(why, wn, "머리글이 김"); return false; }
+    cli.stop();                                       // HTTPClient가 열어 둔 연결이 있으면 닫는다
+    if (!cli.connect("api.telegram.org", 443)) { snprintf(why, wn, "연결 실패"); return false; }
+    char req[400];                                    // 토큰(약 46자)이 들어가면 200자를 넘는다 (12-05 늘 실패하던 까닭)
+    int rn = snprintf(req, sizeof(req),
+        "POST /bot%s/sendDocument HTTP/1.1\r\nHost: api.telegram.org\r\n"
+        "Content-Type: multipart/form-data; boundary=%s\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+        token, B, (unsigned)(hn + len + tn));
+    if (rn <= 0 || rn >= (int)sizeof(req)) { cli.stop(); snprintf(why, wn, "요청 머리글이 김"); return false; }
+    bool ok = cli.write((const uint8_t*)req, rn) == (size_t)rn && cli.write((const uint8_t*)head, hn) == (size_t)hn;
+    // 1KB씩 쉬어 가며 보낸다: 속도 제한 LTE에서 4KB 넘게 한꺼번에 보내면 늘 4096바이트에서 끊겼다 (2026-12-05)
+    size_t o = 0;
+    int err = 0;
+    uint32_t td = millis();
+    while (ok && o < len) {
+        size_t k = len - o > DOC_CHUNK ? DOC_CHUNK : len - o;
+        errno = 0;
+        size_t w = cli.write((const uint8_t*)data + o, k);
+        if (w == 0) { ok = false; err = errno; break; }
+        o += w;
+        vTaskDelay(pdMS_TO_TICKS(DOC_PACE_MS));
+    }
+    ok = ok && cli.write((const uint8_t*)tail, tn) == (size_t)tn;
+    if (!ok) snprintf(why, wn, "보내다 끊김 (%u/%u바이트, 연결부터 %lu초, 보내기부터 %lu초, errno %d)", (unsigned)o, (unsigned)len,
+                      (unsigned long)((millis() - t0) / 1000), (unsigned long)((millis() - td) / 1000), err);
+    // 답의 첫 줄 "HTTP/1.1 200 OK"
+    char st[16] = {};
+    size_t sn = 0;
+    uint32_t tw = millis();
+    while (ok && sn < sizeof(st) - 1 && millis() - tw < 30000) {
+        int c = cli.read();
+        if (c < 0) { if (!cli.connected()) break; vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        if (c == '\n') break;
+        st[sn++] = (char)c;
+    }
+    cli.stop();
+    if (ok && strncmp(st + (sn > 9 ? 9 : sn), "200", 3) != 0) {
+        snprintf(why, wn, "서버 답: %s", sn ? st : "없음");
+        ok = false;
+    }
+    if (!ok) Serial.printf("[net] telegram file send failed: %s\n", why);
+    return ok;
+}
+
+// 4G에서 올리다 끊기는 일이 있어(12-05: 4096/49415바이트에서) 세 번까지 다시 보낸다
+static bool sendDoc(NetworkClientSecure& cli, const char* token, int64_t chat, const char* name,
+                    const char* data, size_t len, const char* caption, char* why, size_t wn) {
+    for (uint8_t i = 0; i < 3; i++) {
+        if (i) vTaskDelay(pdMS_TO_TICKS(3000));
+        if (sendDocOnce(cli, token, chat, name, data, len, caption, why, wn)) return true;
+    }
+    size_t k = strlen(why);
+    snprintf(why + k, wn - k, ", 3번 시도");
+    return false;
 }
 
 static void ack(NetworkClientSecure& cli, const char* token, int64_t updateId) {
@@ -159,6 +312,10 @@ static void ack(NetworkClientSecure& cli, const char* token, int64_t updateId) {
     s_offset = updateId + 1;
 }
 
+// 펌웨어 받기 (2026-12-05 고침). Update.writeStream은 쓰지 않는다: TLS에서 1바이트씩 읽어 느리고, 연결이 멈추면
+// 긴 대기를 되풀이한다. 4G에서 받다가 멈추는 일이 실제로 있어(19%에서 멈춤) 끊긴 곳부터 이어 받는다:
+// OTA_STALL_MS 동안 아무것도 안 오면 연결을 끊고 Range로 다시 요청한다 (OTA_TRIES번까지).
+// 서버가 Range를 안 받으면(200) 처음부터 다시 받는다
 static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, char* why, size_t wn) {
     String body;
     int code = httpGet(cli, api(token, "getFile") + "?file_id=" + m.fileId, body, 15000);
@@ -167,44 +324,161 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
         snprintf(why, wn, "getFile 실패 (%d)", code);
         return false;
     }
-    HTTPClient http;
-    http.setTimeout(30000);
-    http.setConnectTimeout(10000);
-    if (!http.begin(cli, String("https://api.telegram.org/file/bot") + token + "/" + path)) {
-        snprintf(why, wn, "다운로드 연결 실패");
-        return false;
-    }
-    code = http.GET();
-    int len = http.getSize();
-    if (code != 200 || len <= 0) {
-        http.end();
-        snprintf(why, wn, "다운로드 실패 (%d, %d바이트)", code, len);
-        return false;
-    }
+    String url = String("https://api.telegram.org/file/bot") + token + "/" + path;
     { Lock l; s_info.otaRunning = true; s_info.otaPct = 0; }
-    Update.onProgress([](size_t done, size_t total) {
-        Lock l;
-        s_info.otaPct = (uint8_t)(total ? done * 100 / total : 0);
-    });
-    bool ok = Update.begin((size_t)len);
-    size_t wrote = ok ? Update.writeStream(*http.getStreamPtr()) : 0;
-    http.end();
-    if (ok && wrote == (size_t)len && Update.end(true)) {
-        { Lock l; s_info.otaRunning = false; s_info.otaPct = 100; }
-        return true;
+    static uint8_t buf[4096];
+    size_t got = 0, total = 0;
+    bool begun = false, done = false;
+    uint32_t t0 = millis();
+    uint8_t logged = 0, tries = 0;
+    snprintf(why, wn, "받지 못함");
+    for (; tries < OTA_TRIES && !done; tries++) {
+        if (tries) {
+            Serial.printf("[net] OTA retry %u from %u bytes\n", (unsigned)tries, (unsigned)got);
+            cli.stop();
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+        HTTPClient http;
+        http.setTimeout(15000);
+        http.setConnectTimeout(10000);
+        if (!http.begin(cli, url)) { snprintf(why, wn, "다운로드 연결 실패"); continue; }
+        char range[32];
+        if (got) { snprintf(range, sizeof(range), "bytes=%u-", (unsigned)got); http.addHeader("Range", range); }
+        code = http.GET();
+        if (got && code == 200) {                     // 이어 받기를 안 받음: 처음부터
+            Serial.println("[net] OTA server ignored Range, starting over");
+            Update.abort();
+            begun = false;
+            got = 0;
+            logged = 0;
+        } else if (code != (got ? 206 : 200)) {
+            snprintf(why, wn, "다운로드 실패 (%d, %u/%u바이트)", code, (unsigned)got, (unsigned)total);
+            http.end();
+            continue;
+        }
+        if (!begun) {
+            int len = http.getSize();
+            if (len <= 0) { snprintf(why, wn, "크기 모름 (%d)", len); http.end(); continue; }
+            total = (size_t)len;
+            if (!Update.begin(total)) {
+                snprintf(why, wn, "시작 실패 (%s)", Update.errorString());
+                http.end();
+                break;                                    // 다시 해도 안 된다
+            }
+            begun = true;
+        }
+        NetworkClient* st = http.getStreamPtr();
+        uint32_t lastData = millis();
+        bool fatal = false;
+        while (st && got < total) {
+            int a = st->available();
+            if (a <= 0) {
+                if (!st->connected()) { snprintf(why, wn, "연결이 끊김 (%u/%u바이트)", (unsigned)got, (unsigned)total); break; }
+                if (millis() - lastData > OTA_STALL_MS) {
+                    snprintf(why, wn, "%lu초 동안 받은 것 없음 (%u/%u바이트)", (unsigned long)(OTA_STALL_MS / 1000),
+                             (unsigned)got, (unsigned)total);
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            size_t want = (size_t)a < sizeof(buf) ? (size_t)a : sizeof(buf);
+            if (want > total - got) want = total - got;
+            int r = st->read(buf, want);
+            if (r <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+            if (Update.write(buf, (size_t)r) != (size_t)r) {
+                snprintf(why, wn, "쓰기 실패 (%u/%u, %s)", (unsigned)got, (unsigned)total, Update.errorString());
+                fatal = true;
+                break;
+            }
+            got += (size_t)r;
+            lastData = millis();
+            uint8_t pct = (uint8_t)(got * 100 / total);
+            { Lock l; s_info.otaPct = pct; }
+            if (pct / 10 > logged) {
+                logged = pct / 10;
+                Serial.printf("[net] OTA %u%% (%u/%u bytes, %lus)\n", (unsigned)pct, (unsigned)got, (unsigned)total,
+                              (unsigned long)((millis() - t0) / 1000));
+            }
+        }
+        http.end();
+        if (fatal) break;
+        done = begun && got == total;
     }
-    snprintf(why, wn, "쓰기 실패 (%u/%d, %s)", (unsigned)wrote, len, Update.errorString());
-    Update.abort();
-    { Lock l; s_info.otaRunning = false; }
-    return false;
+    cli.stop();
+    bool ok = done;
+    if (ok && !Update.end(true)) { snprintf(why, wn, "확인 실패 (%s)", Update.errorString()); ok = false; }
+    if (!ok && begun) Update.abort();
+    { Lock l; s_info.otaRunning = false; if (ok) s_info.otaPct = 100; }
+    if (ok) {
+        uint32_t sec = (millis() - t0) / 1000;
+        snprintf(why, wn, "%lu초, 초당 %luKB, 다시 시도 %u번", (unsigned long)sec,
+                 (unsigned long)(total / 1024 / (sec ? sec : 1)), (unsigned)(tries - 1));
+    } else if (tries >= OTA_TRIES) {
+        size_t k = strlen(why);
+        snprintf(why + k, wn - k, ", %u번 시도", (unsigned)tries);
+    }
+    return ok;
 }
 
 static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
     send(cli, token, chat,
          "WinCtrl 봇\n"
          "/status - 지금 상태\n"
+         "/err - 에러 기록 (최근 것부터, * 확인 안 함)\n"
+         "/time - 시각. /time 2026-12-05 16:00 처럼 맞춤\n"
+         "/raw 24 - 온도제어 10초 기록 최근 24시간 CSV 파일 (기본 1, 최대 72)\n"
+         "/wifi - 와이파이와 텔레그램 상태\n"
+         "/tg - 봇 설정 보기\n"
          "펌웨어 .bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
-         "(PlatformIO: .pio/build/<환경>/firmware.bin)");
+         "(PlatformIO: .pio/build/<환경>/firmware.bin)\n"
+         "와이파이, 봇 설정 바꾸기와 d1 d2 d3는 시리얼에서만.");
+}
+
+// 시리얼 명령을 화면 태스크에 맡기고 답을 보낸다 (2026-12-05)
+static void runCommand(NetworkClientSecure& cli, const char* token, int64_t chat, const char* text) {
+    char line[sizeof(s_cmdLine)];
+    NetRules::toCommand(text, line, sizeof(line));
+    { Lock l; memcpy(s_cmdLine, line, sizeof(s_cmdLine)); s_cmdSt = CmdSt::ASKED; }
+    bool isRaw = strncmp(line, "raw", 3) == 0;
+    if (isRaw) send(cli, token, chat, "기록을 모으는 중...");
+    char* rep = nullptr;
+    size_t len = 0;
+    bool cut = false, got = false;
+    uint32_t t0 = millis();
+    while (!got && millis() - t0 < CMD_WAIT_MS) {
+        {
+            Lock l;
+            if (s_cmdSt == CmdSt::DONE) {
+                rep = s_rep; len = s_repLen; cut = s_repCut;
+                s_rep = nullptr; s_cmdSt = CmdSt::NONE; got = true;
+            }
+        }
+        if (!got) vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (!got) {
+        { Lock l; s_cmdSt = CmdSt::NONE; }               // 늦게 온 답은 putReply가 푼다
+        send(cli, token, chat, "보드가 답하지 않았습니다.");
+        return;
+    }
+    if (!rep || len == 0) {
+        send(cli, token, chat, rep ? "(답 없음)" : "메모리가 모자라 답을 만들지 못했습니다.");
+    } else if (isRaw || len > MSG_MAX) {
+        char name[40];
+        snprintf(name, sizeof(name), "winctrl_%s.%s", line, isRaw ? "csv" : "txt");
+        for (char* p = name; *p; p++) if (*p == ' ' || *p == ':') *p = '_';
+        char cap[80];
+        snprintf(cap, sizeof(cap), "%s, %u바이트%s", line, (unsigned)len, cut ? " (메모리가 모자라 뒤를 잘랐습니다)" : "");
+        char why[160];
+        if (!sendDoc(cli, token, chat, name, rep, len, cap, why, sizeof(why))) {
+            char t[220];
+            snprintf(t, sizeof(t), "파일을 보내지 못했습니다: %s", why);
+            send(cli, token, chat, t);
+        }
+    } else {
+        send(cli, token, chat, rep);
+    }
+    free(rep);
 }
 
 static void status(NetworkClientSecure& cli, const char* token, int64_t chat) {
@@ -247,6 +521,10 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
         Serial.printf("[net] telegram: owner not set, chat %lld asked (tg chat %lld)\n", (long long)m.chat, (long long)m.chat);
         break;
     case TgAct::HELP:   help(cli, token, m.chat); break;
+    case TgAct::COMMAND: runCommand(cli, token, m.chat, m.text); break;
+    case TgAct::SERIAL_ONLY:
+        send(cli, token, m.chat, "이 명령은 보드 시리얼(또는 메뉴)에서만 합니다. 원격으로 연결 설정을 바꾸다 끊기면 되돌릴 수 없습니다.");
+        break;
     case TgAct::STATUS: status(cli, token, m.chat); break;
     case TgAct::BAD_FILE:
         send(cli, token, m.chat, "펌웨어(.bin, 64KB 이상)가 아니어서 받지 않았습니다.");
@@ -262,7 +540,12 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
         char why[96];
         if (ota(cli, token, m, why, sizeof(why))) {
             s_otaMark = OTA_MARK;
-            send(cli, token, m.chat, "펌웨어를 바꿨습니다. 다시 켭니다.");
+            const esp_partition_t* run = esp_ota_get_running_partition();
+            s_prevAddr = run ? run->address : 0;
+            s_trialBoots = 0;
+            s_trialMagic = run ? TRIAL_MAGIC : 0;
+            snprintf(txt, sizeof(txt), "펌웨어를 바꿨습니다 (%s). 다시 켭니다.", why);
+            send(cli, token, m.chat, txt);
             setLast("OTA OK, restarting");
             s_restart = true;
         } else {
@@ -294,7 +577,14 @@ static void loop(void*) {
             memcpy(token, s_token, sizeof(token)); owner = s_owner;
         }
         if (doForget) { WiFi.disconnect(true, true); setLast("WiFi forgotten"); }
-        if (doConnect) { WiFi.begin(ssid, pass); setLast("WiFi connecting"); }
+        if (doConnect) {
+            // 연결 시도 중에는 ESP32가 새 이름/비밀번호를 받지 않는다 (ESP_ERR_WIFI_STATE): 먼저 끊는다
+            WiFi.disconnect();
+            vTaskDelay(pdMS_TO_TICKS(300));
+            WiFi.begin(ssid, pass);
+            s_downSince = millis() | 1;
+            setLast("WiFi connecting");
+        }
         memset(pass, 0, sizeof(pass));
         if (doWps && !s_wpsActive) wpsStart();
 
@@ -314,7 +604,13 @@ static void loop(void*) {
         }
         if (!up && have && !s_wpsActive) {
             if (!s_downSince) s_downSince = millis() | 1;
-            else if (millis() - s_downSince >= RECONNECT_MS) { WiFi.reconnect(); s_downSince = millis() | 1; }
+            else if (millis() - s_downSince >= RECONNECT_MS) {
+                // 시도 중이면 reconnect가 거절되므로 끊고 기억한 것으로 처음부터 다시
+                WiFi.disconnect();
+                vTaskDelay(pdMS_TO_TICKS(300));
+                WiFi.begin();
+                s_downSince = millis() | 1;
+            }
         } else s_downSince = 0;
 
         if (up && token[0]) {
@@ -322,13 +618,37 @@ static void loop(void*) {
                 announced = true;
                 if (s_otaMark == OTA_MARK) {
                     s_otaMark = 0;
-                    char txt[96];
-                    snprintf(txt, sizeof(txt), "업데이트 뒤 켜졌습니다: WIN CTRL %02u.%02u, build %s %s",
-                             FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
-                    send(cli, token, owner, txt);
+                    char txt[300];
+                    if (s_rolledBack)
+                        snprintf(txt, sizeof(txt), "업데이트한 펌웨어가 정상으로 확인되지 않아(죽었거나 %lu분 안에 텔레그램에 붙지 못함) "
+                                 "이전 펌웨어로 되돌렸습니다.\n지금: WIN CTRL %02u.%02u, build %s %s",
+                                 (unsigned long)(TRIAL_MS / 60000), FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
+                    else
+                        snprintf(txt, sizeof(txt), "업데이트 뒤 켜졌습니다: WIN CTRL %02u.%02u, build %s %s%s",
+                                 FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__,
+                                 s_trial ? "\n텔레그램 연결 확인, 정상으로 표시합니다." : "");
+                    if (send(cli, token, owner, txt)) trialPassed();
                 }
             }
+            // 쌓인 알림을 먼저 보낸다
+            for (;;) {
+                char note[sizeof(s_note[0]) + 48];
+                {
+                    Lock l;
+                    if (!owner || s_noteCount == 0) break;
+                    strcpy(note, s_note[s_noteHead]);
+                    s_noteHead = (uint8_t)((s_noteHead + 1) % NOTIFY_MAX);
+                    s_noteCount--;
+                    if (s_noteCount == 0 && s_noteLost) {
+                        size_t k = strlen(note);
+                        snprintf(note + k, sizeof(note) - k, "\n(알림 %u개는 넘쳐서 못 보냄, /err)", (unsigned)s_noteLost);
+                        s_noteLost = 0;
+                    }
+                }
+                send(cli, token, owner, note);
+            }
             pollBot(cli, token, owner);
+            if (s_trial && s_info.botOk) trialPassed();
         } else {
             vTaskDelay(pdMS_TO_TICKS(500));
         }
@@ -342,11 +662,15 @@ void begin(const char* token, int64_t owner) {
     WiFi.persistent(true);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    WiFi.setSleep(false);   // 절전(모뎀 슬립)을 끈다: 업데이트 받기가 초당 2KB로 느렸다 (2026-12-05). 24V 전원이라 전력은 상관없다
     WiFi.setHostname("winctrl");
     char ssid[33];
     if (storedSsid(ssid, sizeof(ssid))) { WiFi.begin(); Serial.printf("[net] WiFi '%s' connecting\n", ssid); }
     else Serial.println("[net] WiFi not set: 'wps' (then press router WPS) or 'wifi NAME PASSWORD'");
     if (s_otaMark == OTA_MARK) Serial.println("[net] started after telegram update");
+    if (s_trial) Serial.printf("[net] new firmware on trial (boot %lu of %u): must reach telegram within %lu min or it rolls back\n",
+                               (unsigned long)s_trialBoots, (unsigned)TRIAL_BOOTS + 1, (unsigned long)(TRIAL_MS / 60000));
+    if (s_rolledBack) Serial.println("[net] the updated firmware failed its trial: rolled back to this one");
     xTaskCreatePinnedToCore(loop, "net", 12288, nullptr, 1, nullptr, 0);
 }
 
@@ -366,6 +690,31 @@ void connect(const char* ssid, const char* pass) {
     s_reqConnect = true;
 }
 
+void notify(const char* text) {
+    Lock l;
+    if (s_noteCount >= NOTIFY_MAX) { s_noteLost++; return; }
+    char* d = s_note[(s_noteHead + s_noteCount) % NOTIFY_MAX];
+    strncpy(d, text, sizeof(s_note[0]) - 1);
+    d[sizeof(s_note[0]) - 1] = 0;
+    s_noteCount++;
+}
+
+bool takeCommand(char* line, size_t n) {
+    Lock l;
+    if (s_cmdSt != CmdSt::ASKED || n == 0) return false;
+    strncpy(line, s_cmdLine, n - 1);
+    line[n - 1] = 0;
+    s_cmdSt = CmdSt::TAKEN;
+    return true;
+}
+
+void putReply(char* buf, size_t len, bool cut) {
+    Lock l;
+    if (s_cmdSt != CmdSt::TAKEN) { free(buf); return; }   // 네트워크 태스크가 기다리다 그만뒀다
+    s_rep = buf; s_repLen = len; s_repCut = cut;
+    s_cmdSt = CmdSt::DONE;
+}
+
 void forget()   { Lock l; s_reqForget = true; }
 void startWps() { Lock l; s_reqWps = true; }
 
@@ -377,6 +726,35 @@ void setStatusText(const char* text) {
 
 Info info() { Lock l; return s_info; }
 
-bool restartRequested() { return s_restart; }
+// 시험 중인 펌웨어가 TRIAL_MS 안에 텔레그램에 붙지 못하면 다시 켠다 (정상 표시가 없으니 부트로더가 이전 것으로).
+// 화면 태스크가 보므로 네트워크 태스크가 멈춰 있어도 된다
+bool restartRequested() {
+    if (s_trial && millis() > TRIAL_MS) {
+        Serial.println("[net] trial timed out: rolling back");
+        if (rollBack()) return true;
+    }
+    return s_restart;
+}
+
+// setup() 맨 앞에서: 업데이트 뒤 시험 중이면 켠 횟수를 세고, 넘으면 바로 되돌린다 (2026-12-05)
+void bootCheck() {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    s_pendingVerify = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+    if (s_rolledMagic == ROLLED_MAGIC) { s_rolledMagic = 0; s_rolledBack = true; }
+    if (s_trialMagic == TRIAL_MAGIC) {
+        if (run && run->address == s_prevAddr) {   // 업데이트 전 칸으로 켜졌다: 부트로더가 되돌린 것
+            s_trialMagic = 0;
+            s_rolledBack = true;
+        } else if (++s_trialBoots > TRIAL_BOOTS) {
+            Serial.printf("[net] new firmware restarted %lu times without reaching telegram\n", (unsigned long)s_trialBoots);
+            if (rollBack()) { delay(100); ESP.restart(); }
+        } else {
+            s_trial = true;
+        }
+    } else if (s_pendingVerify) {
+        s_trial = true;                           // 부트로더 되돌리기가 있는 보드
+    }
+}
 
 }  // namespace Net

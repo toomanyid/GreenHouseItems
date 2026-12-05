@@ -19,6 +19,7 @@
 #include "io_Net.h"
 #include "dev_Rtc.h"
 #include "Clock.h"
+#include "io_Out.h"
 
 namespace {
 
@@ -160,9 +161,12 @@ private:
     uint32_t stampNow(uint32_t now, bool& rtc) const;
     void saveClockField(uint32_t now);
     void statsTick(uint32_t now);
-    void printStamp(uint32_t stamp) const;
+    void printStamp(Out& o, uint32_t stamp) const;
 public:
     bool serialCommand(const char* line);
+    bool command(const char* line, Out& o);     // 시리얼과 텔레그램이 같이 쓰는 명령 (2026-12-05)
+    void remoteCommand();                       // 텔레그램이 맡긴 명령을 처리해 답을 넘긴다
+    void notifyError(uint8_t window, Cause c, uint32_t time);   // 새 에러를 텔레그램으로
 private:
     Rtc      _rtc;
     bool     _clockOk = false;
@@ -583,10 +587,10 @@ uint32_t Ui::stampNow(uint32_t now, bool& rtc) const {
     return (now / 1000) | TEMP_REC_UPTIME;
 }
 
-void Ui::printStamp(uint32_t stamp) const {
-    if (stamp & TEMP_REC_UPTIME) { Serial.printf("up+%lus", (unsigned long)(stamp & ~TEMP_REC_UPTIME)); return; }
+void Ui::printStamp(Out& o, uint32_t stamp) const {
+    if (stamp & TEMP_REC_UPTIME) { o.printf("up+%lus", (unsigned long)(stamp & ~TEMP_REC_UPTIME)); return; }
     DateTime t = Clock::fromSeconds(stamp);
-    Serial.printf("%04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    o.printf("%04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
 
 // 메뉴에서 시각 한 칸을 저장: 지금 시각에서 그 칸만 바꿔 RTC에 넣는다
@@ -737,17 +741,27 @@ void Ui::statsTick(uint32_t now) {
 #endif
 }
 
-struct DumpCtx { const Ui* ui; uint32_t n; };
+struct DumpCtx { const Ui* ui; Out* o; };
 
 // 정수를 소수로 찍는다 (float를 쓰지 않는다): div 10 → "-1.2", div 1000 → "0.005"
-static void printFixed(int32_t v, int32_t div) {
+static void printFixed(Out& o, int32_t v, int32_t div) {
     int32_t a = v < 0 ? -v : v;
     int digits = div >= 10000 ? 4 : div >= 1000 ? 3 : div >= 100 ? 2 : 1;
-    Serial.printf("%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), digits, (long)(a % div));
+    o.printf("%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), digits, (long)(a % div));
 }
 
-// 시리얼 명령: time, raw. 맡았으면 true
+// 시리얼에 쓰는 Out
+struct SerialOut : Out {
+    void write(const char* s, size_t n) override { Serial.write((const uint8_t*)s, n); }
+};
+
 bool Ui::serialCommand(const char* line) {
+    SerialOut o;
+    return command(line, o);
+}
+
+// 명령: time, raw, err, wifi, wps, tg. 맡았으면 true. 텔레그램에서 막을 것은 NetRules가 먼저 거른다
+bool Ui::command(const char* line, Out& o) {
     while (*line == ' ') line++;
     char w[8] = {};
     uint8_t k = 0;
@@ -759,43 +773,43 @@ bool Ui::serialCommand(const char* line) {
     if (strcmp(w, "time") == 0) {
         if (*arg) {
             DateTime t;
-            if (!Clock::parse(arg, t)) { Serial.println("[clock] format: time YYYY-MM-DD HH:MM[:SS]"); return true; }
+            if (!Clock::parse(arg, t)) { o.println("[clock] format: time YYYY-MM-DD HH:MM[:SS]"); return true; }
             if (!_rtc.present()) _rtc.begin();
-            if (!_rtc.write(t)) { Serial.println("[clock] set FAILED: no RTC"); return true; }
+            if (!_rtc.write(t)) { o.println("[clock] set FAILED: no RTC"); return true; }
             _clockOk = false;
             syncClock(now);
         }
         DateTime t;
-        if (clockNow(now, t)) Serial.printf("[clock] %04u-%02u-%02u %02u:%02u:%02u (RTC %s)\n", t.year, t.month, t.day,
+        if (clockNow(now, t)) o.printf("[clock] %04u-%02u-%02u %02u:%02u:%02u (RTC %s)\n", t.year, t.month, t.day,
                                             t.hour, t.minute, t.second, _rtc.present() ? "ok" : "not answering");
-        else Serial.printf("[clock] not set (RTC %s)\n", _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
+        else o.printf("[clock] not set (RTC %s)\n", _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
         return true;
     }
     if (strcmp(w, "wifi") == 0) {
-        if (strcmp(arg, "forget") == 0) { Net::forget(); Serial.println("[net] forgetting WiFi"); return true; }
+        if (strcmp(arg, "forget") == 0) { Net::forget(); o.println("[net] forgetting WiFi"); return true; }
         if (*arg) {
             // 마지막 낱말이 비밀번호, 그 앞이 이름 (이름에 띄어쓰기가 있어도 된다)
             const char* sp = strrchr(arg, ' ');
-            if (!sp) { Serial.println("[net] usage: wifi NAME PASSWORD | wifi forget | wifi"); return true; }
+            if (!sp) { o.println("[net] usage: wifi NAME PASSWORD | wifi forget | wifi"); return true; }
             char ssid[33] = {};
             size_t len = (size_t)(sp - arg);
             while (len && arg[len - 1] == ' ') len--;
-            if (len == 0 || len > 32 || strlen(sp + 1) > 64) { Serial.println("[net] name 1~32, password up to 64 chars"); return true; }
+            if (len == 0 || len > 32 || strlen(sp + 1) > 64) { o.println("[net] name 1~32, password up to 64 chars"); return true; }
             memcpy(ssid, arg, len);
             Net::connect(ssid, sp + 1);
-            Serial.printf("[net] connecting to '%s' (saved by ESP32)\n", ssid);
+            o.printf("[net] connecting to '%s' (saved by ESP32)\n", ssid);
             return true;
         }
         Net::Info n = Net::info();
         const char* st = n.state == Net::State::CONNECTED ? "connected" : n.state == Net::State::CONNECTING ? "not connected"
                        : n.state == Net::State::WPS ? "WPS running" : "not set";
-        Serial.printf("[net] WiFi %s, '%s', %s, %d dBm | telegram %s%s | last: %s\n", st, n.ssid, n.ip[0] ? n.ip : "-",
+        o.printf("[net] WiFi %s, '%s', %s, %d dBm | telegram %s%s | last: %s\n", st, n.ssid, n.ip[0] ? n.ip : "-",
                       n.rssi, !n.botSet ? "not set" : (n.botOk ? "ok" : "no reply"), n.otaRunning ? " (updating)" : "", n.last);
         return true;
     }
     if (strcmp(w, "wps") == 0) {
         Net::startWps();
-        Serial.println("[net] WPS started: press the router's WPS button within 2 minutes");
+        o.println("[net] WPS started: press the router's WPS button within 2 minutes");
         return true;
     }
     if (strcmp(w, "tg") == 0) {
@@ -805,22 +819,44 @@ bool Ui::serialCommand(const char* line) {
         if (strncmp(arg, "token ", 6) == 0) {
             const char* t = arg + 6;
             while (*t == ' ') t++;
-            if (strlen(t) >= sizeof(token) || !strchr(t, ':')) { Serial.println("[net] token looks wrong (123456:ABC...)"); return true; }
+            if (strlen(t) >= sizeof(token) || !strchr(t, ':')) { o.println("[net] token looks wrong (123456:ABC...)"); return true; }
             strcpy(token, t);
         } else if (strncmp(arg, "chat ", 5) == 0) {
             owner = strtoll(arg + 5, nullptr, 10);
         } else if (*arg) {
-            Serial.println("[net] usage: tg | tg token 123456:ABC... | tg chat 123456789");
+            o.println("[net] usage: tg | tg token 123456:ABC... | tg chat 123456789");
             return true;
         }
         if (*arg) {
             bool ok = Store::saveBot(token, owner);
             Net::setBot(token, owner);
-            Serial.printf("[net] telegram settings %s\n", ok ? "saved" : "NOT SAVED");
+            o.printf("[net] telegram settings %s\n", ok ? "saved" : "NOT SAVED");
         }
         size_t tl = strlen(token);
-        Serial.printf("[net] telegram token %s%s, owner chat %lld%s\n", tl ? "...": "(none)", tl > 6 ? token + tl - 6 : "",
+        o.printf("[net] telegram token %s%s, owner chat %lld%s\n", tl ? "...": "(none)", tl > 6 ? token + tl - 6 : "",
                       (long long)owner, owner ? "" : " (none: send any message to the bot to learn it)");
+        return true;
+    }
+    if (strcmp(w, "err") == 0) {
+        // 에러 기록 (스펙 11절, 16건). 메뉴 LOG와 같은 것, 최근 것부터. 시각(없으면 켠 횟수와 켠 뒤 시간) (2026-12-05)
+        uint32_t up = now / 1000;
+        o.printf("[err] %u of %u, newest first (* = not acked). now: boot %u, up %lud %02lu:%02lu\n",
+                 (unsigned)_log.count(), (unsigned)ERROR_LOG_SIZE, (unsigned)_boot, (unsigned long)(up / 86400),
+                 (unsigned long)(up / 3600 % 24), (unsigned long)(up / 60 % 60));
+        for (uint8_t i = 0; i < _log.count(); i++) {
+            const ErrorEntry& e = _log.newest(i);
+            const char* win = e.window == 1 ? "W1" : (e.window == 2 ? "W2" : "ALL");
+            o.printf("%2u %c %-3s %-15s ", (unsigned)(i + 1), e.acked ? ' ' : '*', win, Fmt::causeLog(e.cause));
+            if (e.time) {
+                DateTime d = Clock::fromSeconds(e.time);
+                o.printf("%04u-%02u-%02u %02u:%02u:%02u\n", d.year, d.month, d.day, d.hour, d.minute, d.second);
+            } else {
+                o.printf("boot %u, up %lud %02lu:%02lu:%02lu%s\n", (unsigned)e.bootCount, (unsigned long)(e.uptimeS / 86400),
+                         (unsigned long)(e.uptimeS / 3600 % 24), (unsigned long)(e.uptimeS / 60 % 60),
+                         (unsigned long)(e.uptimeS % 60), e.bootCount == _boot ? " (this boot)" : "");
+            }
+        }
+        if (_log.count() == 0) o.println("[err] no errors");
         return true;
     }
     if (strcmp(w, "raw") == 0) {
@@ -830,32 +866,75 @@ bool Ui::serialCommand(const char* line) {
         uint32_t n = hours * 360;
         uint32_t cnt = Store::rawCount();
         if (n > cnt) n = cnt;
-        Serial.printf("[raw] %lu of %lu records (10 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
+        o.printf("[raw] %lu of %lu records (10 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
                       (unsigned)TEMP_REC_VERSION);
-        Serial.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,alpha,b,sigmaB,beta,d,innov,Q,uCmd%,flags,mode");
-        DumpCtx ctx = { this, 0 };
+        o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,alpha,b,sigmaB,beta,d,innov,Q,uCmd%,flags,mode");
+        DumpCtx ctx = { this, &o };
         Store::rawEach(n, [](const TempRec& r, void* c) {
             const Ui* ui = ((DumpCtx*)c)->ui;
-            ui->printStamp(r.time);
-            Serial.printf(",%lu,%u,%.9g,%.9g,", (unsigned long)r.ms, (unsigned)r.dtMs, (double)r.Tm, (double)r.uAvg);   // float 그대로 (다시 돌리기)
-            printFixed(r.setT, 10);
+            Out& o = *((DumpCtx*)c)->o;
+            ui->printStamp(o, r.time);
+            o.printf(",%lu,%u,%.9g,%.9g,", (unsigned long)r.ms, (unsigned)r.dtMs, (double)r.Tm, (double)r.uAvg);   // float 그대로 (다시 돌리기)
+            printFixed(o, r.setT, 10);
             for (uint8_t i = 0; i < 2; i++)
-                Serial.printf(",%ld,%ld,%ld,%u", (long)r.pos[i], (long)r.home[i], (long)r.limit[i], (unsigned)r.win[i]);
-            Serial.printf(",");
-            printFixed(r.alpha, 1000);  Serial.printf(",");
-            printFixed(r.b, 10000);     Serial.printf(",");
-            printFixed(r.sigmaB, 10000); Serial.printf(",");
-            printFixed(r.beta, 100);    Serial.printf(",");
-            printFixed(r.d, 10000);     Serial.printf(",");
-            printFixed(r.innov, 1000);  Serial.printf(",");
-            printFixed(r.q, 1000);      Serial.printf(",");
-            printFixed(r.uCmd, 10);
-            Serial.printf(",%u,%u\n", (unsigned)r.flags, (unsigned)r.mode);
+                o.printf(",%ld,%ld,%ld,%u", (long)r.pos[i], (long)r.home[i], (long)r.limit[i], (unsigned)r.win[i]);
+            o.printf(",");
+            printFixed(o, r.alpha, 1000);  o.printf(",");
+            printFixed(o, r.b, 10000);     o.printf(",");
+            printFixed(o, r.sigmaB, 10000); o.printf(",");
+            printFixed(o, r.beta, 100);    o.printf(",");
+            printFixed(o, r.d, 10000);     o.printf(",");
+            printFixed(o, r.innov, 1000);  o.printf(",");
+            printFixed(o, r.q, 1000);      o.printf(",");
+            printFixed(o, r.uCmd, 10);
+            o.printf(",%u,%u\n", (unsigned)r.flags, (unsigned)r.mode);
         }, &ctx);
-        Serial.println("[raw] end");
+        o.println("[raw] end");
         return true;
     }
     return false;
+}
+
+// 에러 기록에 새로 남은 것을 텔레그램으로 알린다 (2026-12-05 사용자 결정). 미확인이 이미 있는 같은 에러는
+// 기록이 늘지 않으므로 알림도 없다. 와이파이가 끊겨 있으면 네트워크 태스크가 붙은 뒤 보낸다
+void Ui::notifyError(uint8_t window, Cause c, uint32_t time) {
+    char t[160];
+    int k = snprintf(t, sizeof(t), "%s %s %s\n", isStopCause(c) ? "[고장, 멈춤]" : "[경고]",
+                     window == 0 ? "ALL" : (window == 1 ? "W1" : "W2"), Fmt::faultLong(c));
+    if (time) {
+        DateTime d = Clock::fromSeconds(time);
+        snprintf(t + k, sizeof(t) - k, "%04u-%02u-%02u %02u:%02u:%02u", d.year, d.month, d.day, d.hour, d.minute, d.second);
+    } else {
+        uint32_t up = millis() / 1000;
+        snprintf(t + k, sizeof(t) - k, "시각 없음, 켠 뒤 %lu:%02lu:%02lu", (unsigned long)(up / 3600),
+                 (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+    }
+    Net::notify(t);
+}
+
+// 텔레그램이 맡긴 명령 (2026-12-05). 답을 메모리(큰 것은 PSRAM)에 모아 네트워크 태스크에 넘긴다.
+// raw는 72시간이면 몇 MB라 줄 수로 크기를 잡는다. 넘치면 자르고 알린다
+void Ui::remoteCommand() {
+    char line[64];
+    if (!Net::takeCommand(line, sizeof(line))) return;
+    Serial.printf("[net] telegram command: %s\n", line);
+    size_t cap = 8192;
+    if (strncmp(line, "raw", 3) == 0) {
+        uint32_t hours = line[3] ? (uint32_t)strtoul(line + 3, nullptr, 10) : 1;
+        if (hours > 72) hours = 72;
+        uint32_t n = hours * 360, cnt = Store::rawCount();
+        if (n > cnt) n = cnt;
+        cap = (size_t)n * 240 + 1024;                    // 한 줄 200자 안팎
+        size_t room = ESP.getFreePsram();
+        room = room > 512 * 1024 ? room - 512 * 1024 : 0;
+        if (cap > room && room > 8192) cap = room;
+    }
+    char* buf = (char*)ps_malloc(cap);
+    if (!buf) buf = (char*)malloc(cap = 8192);
+    BufOut o(buf, buf ? cap : 0);
+    if (!command(line, o)) o.println("?");
+    if (o.full) Serial.printf("[net] reply cut at %u bytes\n", (unsigned)o.len);
+    Net::putReply(buf, o.len, o.full);                    // buf는 네트워크 태스크가 보낸 뒤 푼다
 }
 
 // ============================================================
@@ -867,6 +946,7 @@ void Ui::tick() {
     ControlTask::setUnackedError(_log.hasUnacked());
     consumeEvents(now);
     Dbg::poll([](const char* l) { return s_ui.serialCommand(l); });
+    remoteCommand();
     debugLog(now);
     statsTick(now);
     // 텔레그램 업데이트를 마쳤으면 모아 둔 10초 기록을 플래시에 쓰고 다시 켠다
@@ -958,7 +1038,12 @@ void Ui::consumeEvents(uint32_t now) {
     if (count - from > EVENT_RING_SIZE) from = count - EVENT_RING_SIZE;   // 놓친 것은 버림
     for (uint32_t k = from; k < count; k++) {
         const ErrorEvent& e = _st.events[k % EVENT_RING_SIZE];
-        if (_log.add(e.window, e.cause, _boot, now / 1000)) _logDirty = true;
+        bool rtc;
+        uint32_t stamp = stampNow(now, rtc);
+        if (_log.add(e.window, e.cause, _boot, now / 1000, rtc ? stamp : 0)) {
+            _logDirty = true;
+            notifyError(e.window, e.cause, rtc ? stamp : 0);
+        }
         Serial.printf("[%s] %s %s\n", isStopCause(e.cause) ? "fault" : "warn",
                       e.window == 0 ? "ALL" : (e.window == 1 ? "W1" : "W2"), Fmt::faultLong(e.cause));
         // 경고는 동작을 시도할 때마다 알림음을 한 번 낸다. 기록은 미확인이 이미 있으면 늘지 않는다 (2026-11-28)

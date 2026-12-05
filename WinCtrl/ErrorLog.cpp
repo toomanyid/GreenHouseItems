@@ -5,7 +5,7 @@ void ErrorLog::removeAt(uint8_t i) {
     _count--;
 }
 
-bool ErrorLog::add(uint8_t window, Cause cause, uint16_t bootCount, uint32_t uptimeS) {
+bool ErrorLog::add(uint8_t window, Cause cause, uint16_t bootCount, uint32_t uptimeS, uint32_t time) {
     if (hasUnacked(window, cause)) return false;
     if (_count >= ERROR_LOG_SIZE) {
         // 가득 차면 확인한 것 중 가장 오래된 것부터 지운다. 전부 미확인이면 가장 오래된 것
@@ -21,6 +21,7 @@ bool ErrorLog::add(uint8_t window, Cause cause, uint16_t bootCount, uint32_t upt
     e.acked = false;
     e.bootCount = bootCount;
     e.uptimeS = uptimeS;
+    e.time = time;
     return true;
 }
 

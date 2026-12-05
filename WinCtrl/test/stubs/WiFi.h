@@ -28,6 +28,7 @@ struct WiFiClass {
     bool setHostname(const char*) { return true; }
     wl_status_t begin(const char* = nullptr, const char* = nullptr) { return WL_DISCONNECTED; }
     bool reconnect() { return true; }
+    bool setSleep(bool) { return true; }
     bool disconnect(bool = false, bool = false) { return true; }
     wl_status_t status() { return WL_DISCONNECTED; }
     IPAddress localIP() { return IPAddress(); }

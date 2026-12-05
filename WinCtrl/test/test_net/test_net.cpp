@@ -3,6 +3,7 @@
 #include <string.h>
 #include "io_Json.h"
 #include "io_NetRules.h"
+#include "io_Out.h"
 
 using namespace NetRules;
 
@@ -69,6 +70,42 @@ static void test_decide() {
     CHECK(decide(m, 111, 6000000) == TgAct::BAD_FILE);
 }
 
+static void test_commands() {
+    TgMsg m = {};
+    m.chat = 111;
+    const char* cmd[] = { "/time", "/time 2026-12-05 16:00", "/raw", "/raw 24", "/raw@WinCtrl_001_bot 24", "/err", "/wifi", "/tg", "ERR" };
+    for (const char* t : cmd) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::COMMAND); }
+    const char* serialOnly[] = { "/wifi home 1234", "/wifi forget", "/tg token 1:A", "/tg chat 5", "/wps", "/d1", "/d3", "/d", "/d?" };
+    for (const char* t : serialOnly) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::SERIAL_ONLY); }
+    const char* help[] = { "/start", "/help", "/d4", "/dd", "" };
+    for (const char* t : help) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::HELP); }
+    strcpy(m.text, "/status@WinCtrl_001_bot");
+    CHECK(decide(m, 111, 6000000) == TgAct::STATUS);
+    strcpy(m.text, "/raw 24");
+    CHECK(decide(m, 999, 6000000) == TgAct::IGNORE);               // 남의 채팅은 명령도 안 받음
+    char l[64];
+    toCommand("/Raw@WinCtrl_001_bot 24 ", l, sizeof(l));
+    CHECK(strcmp(l, "raw 24") == 0);
+    toCommand("  time 2026-12-05 16:00", l, sizeof(l));
+    CHECK(strcmp(l, "time 2026-12-05 16:00") == 0);
+    char s4[4];
+    toCommand("/raw 24", s4, sizeof(s4));
+    CHECK(strcmp(s4, "raw") == 0);
+}
+
+static void test_bufout() {
+    char b[8];
+    BufOut o(b, sizeof(b));
+    o.printf("%d", 123);
+    o.print("45");
+    CHECK(!o.full && o.len == 5 && strcmp(b, "12345") == 0);
+    o.println("67");
+    CHECK(o.full && o.len == 7 && strcmp(b, "1234567") == 0);  // 넘치면 자르고 끝에 0
+    BufOut none(nullptr, 0);
+    none.print("x");
+    CHECK(none.full && none.len == 0);
+}
+
 static void test_url() {
     char o[64];
     CHECK(urlEncode("a b&c=\xEC\x98\xA8", o, sizeof(o)) && strcmp(o, "a%20b%26c%3D%EC%98%A8") == 0);
@@ -80,6 +117,8 @@ int main() {
     RUN(test_json);
     RUN(test_parse_update);
     RUN(test_decide);
+    RUN(test_commands);
+    RUN(test_bufout);
     RUN(test_url);
     return finish();
 }

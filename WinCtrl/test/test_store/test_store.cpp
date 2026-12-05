@@ -2,6 +2,7 @@
 #include "../minitest.h"
 #include "Store.h"
 #include <LittleFS.h>
+#include <Preferences.h>
 
 static uint32_t g_seen[200];
 static uint32_t g_n = 0;
@@ -57,7 +58,35 @@ static void test_wrap_deletes_oldest_file() {
     CHECK(g_n == c && g_seen[0] == 1000 + total - c);
 }
 
+// 에러 기록: 옛 모양(시각 없음, 12바이트)을 읽어 옮기고, 새 모양은 그대로 (2026-12-05)
+static void test_error_log_migrate() {
+    struct V1 { uint8_t window; Cause cause; bool acked; uint16_t bootCount; uint32_t uptimeS; };
+    CHECK(sizeof(V1) == 12);
+    V1 old[ERROR_LOG_SIZE] = {};
+    old[0] = { 1, Cause::LIMIT_HIT, true, 12, 189 };
+    old[1] = { 0, Cause::TEMP_LOST, false, 87, 468 };
+    Preferences p;
+    p.putBytes("elog", old, sizeof(old));
+    p.putUChar("ecnt", 2);
+    ErrorLog log;
+    Store::loadErrors(log);
+    CHECK(log.count() == 2);
+    CHECK(log.at(0).window == 1 && log.at(0).cause == Cause::LIMIT_HIT && log.at(0).acked && log.at(0).bootCount == 12
+          && log.at(0).uptimeS == 189 && log.at(0).time == 0);
+    CHECK(log.at(1).cause == Cause::TEMP_LOST && !log.at(1).acked && log.at(1).bootCount == 87 && log.at(1).time == 0);
+    CHECK(log.add(2, Cause::OVERLOAD, 96, 30, 123456789));
+    CHECK(Store::saveErrors(log));
+    CHECK(p.getBytesLength("elog") == ErrorLog::rawSize());
+    ErrorLog back;
+    Store::loadErrors(back);
+    CHECK(back.count() == 3 && back.newest(0).time == 123456789 && back.newest(0).bootCount == 96);
+    p.putBytes("elog", old, 5);                                  // 모르는 크기: 비운다
+    Store::loadErrors(back);
+    CHECK(back.count() == 0);
+}
+
 int main() {
+    RUN(test_error_log_migrate);
     RUN(test_batch_and_order);
     RUN(test_wrap_deletes_oldest_file);
     return finish();

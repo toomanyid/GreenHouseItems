@@ -45,13 +45,38 @@ bool saveSettings(const Settings& s) {
     return s_prefs.putBytes("set", &s, sizeof(Settings)) == sizeof(Settings);
 }
 
+// 옛 에러 기록 모양 (2026-12-05 전, 시각 없음). 얼려 두고 옮긴다
+struct ErrorEntryV1 {
+    uint8_t  window;
+    Cause    cause;
+    bool     acked;
+    uint16_t bootCount;
+    uint32_t uptimeS;
+};
+
 void loadErrors(ErrorLog& log) {
     log.clear();
     size_t n = s_prefs.getBytesLength("elog");
-    if (n != ErrorLog::rawSize()) return;
     uint8_t cnt = s_prefs.getUChar("ecnt", 0);
-    if (s_prefs.getBytes("elog", log.raw(), ErrorLog::rawSize()) != ErrorLog::rawSize()) { log.clear(); return; }
-    log.setCount(cnt);
+    if (n == ErrorLog::rawSize()) {
+        if (s_prefs.getBytes("elog", log.raw(), ErrorLog::rawSize()) != ErrorLog::rawSize()) { log.clear(); return; }
+        log.setCount(cnt);
+        return;
+    }
+    if (n == sizeof(ErrorEntryV1) * ERROR_LOG_SIZE) {
+        ErrorEntryV1 old[ERROR_LOG_SIZE];
+        if (s_prefs.getBytes("elog", old, sizeof(old)) != sizeof(old)) return;
+        ErrorEntry* e = reinterpret_cast<ErrorEntry*>(log.raw());
+        for (uint8_t i = 0; i < ERROR_LOG_SIZE; i++) {
+            e[i].window = old[i].window;
+            e[i].cause = old[i].cause;
+            e[i].acked = old[i].acked;
+            e[i].bootCount = old[i].bootCount;
+            e[i].uptimeS = old[i].uptimeS;
+            e[i].time = 0;                          // 그때 시각은 모른다
+        }
+        log.setCount(cnt);
+    }
 }
 
 bool saveErrors(const ErrorLog& log) {
@@ -70,7 +95,7 @@ bool saveUiItem(uint8_t item) {
 }
 
 void loadBot(char* token, size_t n, int64_t& owner) {
-    size_t k = s_prefs.getString("tgtok", token, n);
+    size_t k = s_prefs.isKey("tgtok") ? s_prefs.getString("tgtok", token, n) : 0;   // 없을 때 읽으면 에러 로그가 난다
     if (k == 0) token[0] = 0;
     owner = s_prefs.getLong64("tgchat", 0);
 }

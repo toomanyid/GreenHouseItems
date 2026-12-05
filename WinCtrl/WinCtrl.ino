@@ -8,6 +8,7 @@
 #include "io_Debug.h"
 #include <Arduino.h>
 #include "config.h"
+#include "io_Net.h"
 #include "pins.h"
 #include "Types.h"
 #include "Settings.h"
@@ -48,6 +49,7 @@ static void scanI2c() {
 void setup() {
     Serial.begin(115200);
     delay(300);
+    Net::bootCheck();   // 텔레그램 업데이트 뒤 시험: 되풀이해 죽으면 이전 펌웨어로 (2026-12-05)
     Serial.printf("\n[boot] %s %02u.%02u  build %s %s\n",
                   PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
 #ifdef WINCTRL_BENCH

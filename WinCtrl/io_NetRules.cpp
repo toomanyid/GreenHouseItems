@@ -22,8 +22,35 @@ TgAct decide(const TgMsg& m, int64_t owner, uint32_t maxSize) {
         if (m.fileSize > maxSize) return TgAct::TOO_BIG;
         return TgAct::OTA;
     }
-    if (strncmp(m.text, "/status", 7) == 0) return TgAct::STATUS;
+    char line[sizeof(m.text)];
+    toCommand(m.text, line, sizeof(line));
+    char w[8] = {};
+    size_t k = 0;
+    while (line[k] && line[k] != ' ' && k < sizeof(w) - 1) { w[k] = line[k]; k++; }
+    bool args = line[k] != 0;
+    if (strcmp(w, "status") == 0) return TgAct::STATUS;
+    if (strcmp(w, "time") == 0 || strcmp(w, "raw") == 0 || strcmp(w, "err") == 0) return TgAct::COMMAND;
+    if (strcmp(w, "wifi") == 0 || strcmp(w, "tg") == 0) return args ? TgAct::SERIAL_ONLY : TgAct::COMMAND;
+    if (strcmp(w, "wps") == 0) return TgAct::SERIAL_ONLY;
+    if (w[0] == 'd' && (w[1] == 0 || ((w[1] == '?' || (w[1] >= '1' && w[1] <= '3')) && w[2] == 0))) return TgAct::SERIAL_ONLY;
     return TgAct::HELP;
+}
+
+void toCommand(const char* text, char* line, size_t n) {
+    if (n == 0) return;
+    const char* p = text;
+    while (*p == ' ') p++;
+    if (*p == '/') p++;
+    size_t o = 0;
+    bool first = true, skip = false;
+    for (; *p && o < n - 1; p++) {
+        if (*p == ' ') first = skip = false;
+        else if (first && *p == '@') skip = true;
+        if (skip) continue;
+        line[o++] = first ? (char)tolower((unsigned char)*p) : *p;
+    }
+    while (o && line[o - 1] == ' ') o--;
+    line[o] = 0;
 }
 
 bool parseUpdate(const char* body, TgMsg& m) {
