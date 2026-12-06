@@ -12,7 +12,8 @@
 // Settings.cpp의 load()에 옛 모양과 한 버전씩 올리는 단계를 더한다 (2026-11-28).
 //   3: 위치를 bottom 기준으로 (2026-11-22). 2 이하는 읽지 않음
 //   4: MC 사용, 구성 경고 확인 추가 (2026-11-28)
-const uint16_t SETTINGS_VERSION = 4;
+//   5: 변온관리 추가 (2026-12-06). 옛 설정에서 옮기면 변온관리는 기본값
+const uint16_t SETTINGS_VERSION = 5;
 const size_t   SETTINGS_RAW_MAX = 512;    // 저장된 바이트를 읽을 버퍼 크기 (옛 모양 포함)
 
 // 범위 (내부 단위)
@@ -24,11 +25,23 @@ const int32_t RANGE_IMAX_MIN    = 300;     // 최대 운전 전류 300~30000mA
 const int32_t RANGE_IMAX_MAX    = 30000;
 const int16_t RANGE_MAXRUN_MIN  = 10;      // 최대 구동 시간 10~1200초
 const int16_t RANGE_MAXRUN_MAX  = 1200;
+// 변온관리 (2026-12-06)
+const uint8_t RANGE_VT_MIN_MAX  = 120;     // 보정, 환기 시각 0~120분 (5분 단위)
+const uint8_t RANGE_VT_MIN_STEP = 5;
+const uint8_t RANGE_VT_OPEN_MIN = 5;       // 환기 여는 초 5~120 (1초 단위)
+const uint8_t RANGE_VT_OPEN_MAX = 120;
+const uint8_t RANGE_VT_HOLD_MIN = 1;       // 열어 두는 분 1~10
+const uint8_t RANGE_VT_HOLD_MAX = 10;
+const int16_t RANGE_VT_DROP_MIN = 5;       // 떨어짐 0.5~5.0도 (0.5도 단위)
+const int16_t RANGE_VT_DROP_MAX = 50;
+const int16_t RANGE_TEMP_MIN    = 0;       // 온도 설정 0.0~50.0도 (설정 온도와 같음)
+const int16_t RANGE_TEMP_MAX    = 500;
 
 namespace SettingsRules {
     void defaults(Settings& s);
     void defaultsWindow(WindowSettings& w);
     void defaultsTemp(TempSettings& t);
+    void defaultsVar(VarTempSettings& v);
 
     // 비어 있는 모터 정보(상승/하강/원점 시간, 최대 운전 전류)를 모델별 기본값으로 채운다.
     // 기본값을 하나라도 쓰면 true (켤 때 경고)
@@ -37,6 +50,7 @@ namespace SettingsRules {
     // 저장해도 되는 값인지. 원점 시간이 상승 시간보다 길거나 최대 구동 시간이 상승 시간보다 짧으면 false
     bool validWindow(const WindowSettings& w);
     bool validTemp(const TempSettings& t);
+    bool validVar(const VarTempSettings& v);
     bool valid(const Settings& s);
 
     // 저장된 바이트를 지금 모양으로 읽는다. 옛 버전이면 한 버전씩 옮긴다.

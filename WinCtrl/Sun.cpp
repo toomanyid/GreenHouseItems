@@ -31,4 +31,11 @@ uint32_t sunsetOfDay(uint32_t s, float latDeg, float lonDeg, float tzH) {
     return 86400;
 }
 
+uint32_t sunriseOfDay(uint32_t s, float latDeg, float lonDeg, float tzH) {
+    uint32_t day0 = s - s % 86400;
+    for (uint32_t m = 0; m < 12 * 60; m++)
+        if (sinElevation(day0 + m * 60, latDeg, lonDeg, tzH) > 0) return m * 60;
+    return 0;
+}
+
 }  // namespace Sun

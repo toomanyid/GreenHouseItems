@@ -47,7 +47,6 @@ bool Lcd::begin(uint8_t sda, uint8_t scl) {
     Wire.setTimeOut(20);
     for (uint8_t r = 0; r < ROWS; r++) {
         for (uint8_t c = 0; c < COLS; c++) _want[r][c] = ' ';
-        _split[r] = COLS;
     }
     reinit();
     return _ok;
@@ -120,21 +119,18 @@ void Lcd::writeGlyphs() {
     _glyphDirty = 0;
 }
 
-void Lcd::setLine(uint8_t row, const char* text, uint8_t split) {
+void Lcd::setLine(uint8_t row, const char* text) {
     if (row >= ROWS) return;
     uint8_t c = 0;
     for (; c < COLS && text[c]; c++) _want[row][c] = text[c];
     for (; c < COLS; c++) _want[row][c] = ' ';
-    _split[row] = split > COLS ? COLS : split;
 }
 
-// 2004: 위 두 줄은 16칸 글자의 split 칸 앞에 빈칸 4개, 아래 두 줄은 빈칸
+// 2004: 16x2 글자를 가운데(줄 ROW_2004부터, 칸 COL_2004부터)에 놓고 나머지는 빈칸
 char Lcd::cell(uint8_t row, uint8_t col) const {
-    if (row >= ROWS) return ' ';
-    uint8_t sp = _split[row];
-    if (col < sp) return _want[row][col];
-    if (col < sp + (COLS_2004 - COLS)) return ' ';
-    return _want[row][col - (COLS_2004 - COLS)];
+    if (row < ROW_2004 || row >= ROW_2004 + ROWS) return ' ';
+    if (col < COL_2004 || col >= COL_2004 + COLS) return ' ';
+    return _want[row - ROW_2004][col - COL_2004];
 }
 
 void Lcd::flush() {

@@ -17,8 +17,12 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
         TempClimate::normal(0, beta, gamma);      // 시계를 알면 그달 값으로 바꾼다
         _temp.begin(TmParams(), TrParams(), beta, gamma);
         _temp.setSetpoint(s.temp.setT);
+        _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
+        _regSet = s.temp.setT;
         _month = 0;
     }
+    _vt.reset();
+    _varOn = false;
     _estop.set(false);
     _tempSum = 0;
     _tempN = 0;
@@ -76,11 +80,19 @@ void Dispatcher::alert(const Alert& a, uint32_t now) {
         break;
     case AlertType::MODE_MANUAL:
         _manual = true;
+        _var = false;
         break;
     case AlertType::MODE_AUTO:
         _manual = false;
+        _var = false;
+        break;
+    case AlertType::MODE_VAR:
+        _manual = false;
+        if (!_var) _vt.reset();     // 이미 지난 환기 시각은 건너뛰고 시작
+        _var = true;
         break;
     }
+    if (!_var) { _vt.reset(); _varOn = false; }   // 변온관리에서 나가면 하던 환기는 버린다 (창은 그대로)
 }
 
 bool Dispatcher::job(const Job& j, uint32_t now) {
@@ -105,14 +117,13 @@ bool Dispatcher::job(const Job& j, uint32_t now) {
 
 void Dispatcher::settingsChanged(const Settings& s, uint8_t timesMask, uint8_t calMask) {
     bool wasAuto = _s.temp.sensorAuto;
-    bool setChanged = s.temp.setT != _s.temp.setT;
     if (s.relayUse && !_s.relayUse) _relayRestart = true;
     _s = s;
     for (uint8_t i = 0; i < 2; i++) {
         _w[i].settingsChanged(s.win[i], (timesMask >> i) & 1, (calMask >> i) & 1);
     }
-    _temp.setSetpoint(s.temp.setT);
-    if (setChanged) _temp.decideNow();            // 설정 온도를 바꾸면 바로 판단 (2026-11-26)
+    // 목표는 step()이 정해 넣는다. 바뀌면 바로 판단 (설정 온도 2026-11-26, 변온관리 단계 2026-12-06)
+    _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
     if (!s.temp.sensorAuto) _tempFound = false;
     else if (!wasAuto && _bootDone) {
         // 끔에서 자동으로: 지금 읽는 전류로 바로 판단한다 (2026-11-28)
@@ -201,6 +212,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             }
         }
         TempRegulator::WinView v[2];
+        VarTemp::WinView vv[2];
         for (uint8_t i = 0; i < 2; i++) {
             WinState st = _w[i].state();
             v[i].eligible = _s.win[i].link && _w[i].configured() && st != WinState::FAULT
@@ -209,9 +221,29 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             v[i].pos = _w[i].pos();
             v[i].home = _w[i].home();
             v[i].limit = _w[i].limitPos();
+            vv[i].eligible = v[i].eligible;
+            vv[i].moving = isMovingState(st);
+            vv[i].posState = v[i].posState;
+            vv[i].pos = v[i].pos;
+            vv[i].home = v[i].home;
+            vv[i].limit = v[i].limit;
+        }
+        // 변온관리: 단계에 따라 목표를 정하고, 환기는 직접 창을 연다. 시계가 없으면 자동처럼 설정 온도로
+        _varOn = _var && in.clockS;
+        bool pauseVar = false;
+        if (_varOn) {
+            _vo = _vt.tick(now, in.clockS, _tempValid, _tempValue, _menu, _s.vt, vv);
+            for (uint8_t k = 0; k < _vo.nJobs; k++) _w[_vo.jobs[k].window].submit(_vo.jobs[k]);
+            pauseVar = _vo.pauseReg;
+        }
+        int16_t want = _varOn ? _vo.setT : _s.temp.setT;
+        if (want != _regSet) {
+            _regSet = want;
+            _temp.setSetpoint(want);
+            _temp.decideNow();                     // 목표가 바뀌면 바로 판단
         }
         Job jobs[2];
-        uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual, v, jobs);
+        uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual || pauseVar, v, jobs);
         for (uint8_t k = 0; k < n; k++) _w[jobs[k].window].submit(jobs[k]);
     }
     return out;
@@ -222,9 +254,23 @@ void Dispatcher::fillStatus(Status& st) const {
     st.temp.found = _tempFound;
     st.temp.valid = _tempFound && _tempValid;
     st.temp.temp = _tempValue;
-    st.temp.nextS = (_menu || _manual) ? 0 : _temp.nextDecisionS(_nowMs);
-    st.temp.paused = _menu || _manual;
+    bool paused = _menu || _manual || (_varOn && _vo.pauseReg);
+    st.temp.nextS = paused ? 0 : _temp.nextDecisionS(_nowMs);
+    st.temp.paused = paused;
     st.temp.manual = _manual;
+    st.temp.mode = _manual ? TEMP_MODE_MANUAL : (_var ? TEMP_MODE_VAR : TEMP_MODE_AUTO);
+    if (_varOn) {
+        st.temp.vtStage = (uint8_t)_vo.stage;
+        st.temp.target = _vo.target;
+        st.temp.ventLeftS = _vo.ventLeftS;
+        st.temp.vtAm = _vo.am;
+        st.temp.vtPm = _vo.pm;
+    } else {
+        st.temp.vtStage = (uint8_t)VtStage::NONE;
+        st.temp.target = _s.temp.setT;
+        st.temp.ventLeftS = VENT_LEFT_NONE;
+        st.temp.vtAm = st.temp.vtPm = VENT_WAIT;
+    }
     const TempRec& r = _temp.lastRec();
     st.temp.alpha = r.alpha;
     st.temp.b = r.b;
@@ -246,7 +292,7 @@ void Dispatcher::fillStatus(Status& st) const {
 
 bool Dispatcher::takeTempRec(TempRec& r) {
     if (!_temp.takeRec(r)) return false;
-    r.mode |= (uint8_t)((_manual ? 1 : 0) | (_menu ? 2 : 0));
+    r.mode |= (uint8_t)((_manual ? 1 : 0) | (_menu ? 2 : 0) | (_varOn ? 4 : 0) | (_varOn && _vt.venting() ? 8 : 0));
     return true;
 }
 

@@ -3,6 +3,8 @@
 //   /tmp/rr raw.txt                      : 보드와 같은 값으로 다시 돌려 보드 기록과 같은지 확인 (요약)
 //   /tmp/rr raw.txt setMargin=0.5 qB=... : 값을 바꿔 그때 개도 명령이 어떻게 달라졌을지 (qB, UA, bOneOn, bOneOff, setMargin, Kp, Ki)
 //   /tmp/rr raw.txt ... csv              : 10초마다 한 줄 (time,T,set,uReal%,uBoard%,uReplay%,alpha,b,sigmaB,beta,d,Q,flags)
+//   rise=30 set=30                       : 일출·일몰 보정 분 (변온관리 설정, 2026-12-06). 기록에 없으므로 보드 설정과
+//                                          같게 넣는다. 기본은 기록 모양 2 이상이면 30/30(기본값), 1이면 0/0
 // 기록에는 추정기와 판단에 들어간 입력(10초 평균 온도와 개도, 창 위치, 설정, 멈춤, 시각, ms)이 그대로 있다.
 // 그래서 같은 값이면 보드와 똑같은 결과가 나온다 (test_tempmodel test_replay_same).
 // 창은 기록된 실제 위치를 쓰므로 값을 바꾼 결과는 "그 순간 무엇을 명령했을지"다 (창이 달리 움직인 뒤까지는 아님).
@@ -54,12 +56,14 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: rr raw.txt [name=value ...] [csv]\n"); return 1; }
     bool csv = false, changed = false;
     TmParams ep; TrParams rp;
+    int riseMin = -1, setMin = -1;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "csv")) { csv = true; continue; }
         const char* eq = strchr(argv[i], '=');
         if (!eq) { fprintf(stderr, "unknown %s\n", argv[i]); return 1; }
         float v = (float)atof(eq + 1); size_t n = eq - argv[i];
-        changed = true;
+        bool model = !(n == 4 && !strncmp(argv[i], "rise", n)) && !(n == 3 && !strncmp(argv[i], "set", n));
+        if (model) changed = true;                         // 보정 분은 보드 설정을 맞추는 것이라 바꾼 값으로 보지 않는다
         if (!strncmp(argv[i], "qB", n)) ep.qB = v;
         else if (!strncmp(argv[i], "UA", n)) ep.UA = v;
         else if (!strncmp(argv[i], "bOneOn", n)) rp.bOneOn = v;
@@ -67,6 +71,8 @@ int main(int argc, char** argv) {
         else if (!strncmp(argv[i], "setMargin", n)) rp.setMargin = v;
         else if (!strncmp(argv[i], "Kp", n)) rp.Kp = v;
         else if (!strncmp(argv[i], "Ki", n)) rp.Ki = v;
+        else if (n == 4 && !strncmp(argv[i], "rise", n)) riseMin = (int)v;
+        else if (n == 3 && !strncmp(argv[i], "set", n)) setMin = (int)v;
         else { fprintf(stderr, "unknown %s\n", argv[i]); return 1; }
     }
     FILE* f = fopen(argv[1], "r");
@@ -75,6 +81,11 @@ int main(int argc, char** argv) {
     while (fgets(line, sizeof line, f)) if (parse(line, r)) R.push_back(r);
     fclose(f);
     if (R.empty()) { fprintf(stderr, "no records (10 s record format, version %u)\n", (unsigned)TEMP_REC_VERSION); return 1; }
+    bool v2 = (R[0].mode >> 4) >= 2;
+    if (riseMin < 0) riseMin = v2 ? 30 : 0;
+    if (setMin < 0) setMin = v2 ? 30 : 0;
+    rp.riseShiftMin = (uint16_t)riseMin;
+    rp.setShiftMin = (uint16_t)setMin;
 
     TempRegulator reg;
     uint8_t month = 0;

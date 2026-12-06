@@ -345,6 +345,35 @@ void waitSecs3(char* out, uint16_t s) {
     out[2] = (char)('0' + s % 10);
 }
 
+void bigRight(char* r0, char* r1, const char* stage, int32_t secs, int16_t target, bool resync) {
+    r0[7] = '[';
+    for (uint8_t i = 0; i < 3; i++) r0[8 + i] = stage[i] ? stage[i] : ' ';
+    r0[11] = ']';
+    if (secs == SECS_UNKNOWN) memcpy(r0 + 13, " --", 3);
+    else if (secs >= 0) waitSecs3(r0 + 13, (uint16_t)(secs > 999 ? 999 : secs));
+    if (resync) { memcpy(r1 + 10, "RESYNC", 6); return; }
+    if (target == TARGET_NONE) return;
+    r1[11] = ARROW_RIGHT;
+    char t[8];
+    temp4(t, target);
+    memcpy(r1 + 12, t, 4);
+}
+
+char manualMark(const WindowStatus& w, bool blinkOn) {
+    char c = statusChar(w);
+    bool moving = w.state == WinState::MOVING || w.state == WinState::CLOSING || w.state == WinState::HOMING
+               || w.state == WinState::CALIBRATING;
+    if (moving && !blinkOn) return ' ';
+    return c;
+}
+
+void tempC(char* out, int16_t t, bool valid) {
+    if (!valid) strcpy(out, "--.-");
+    else temp4(out, t);
+    out[4] = 'C';
+    out[5] = 0;
+}
+
 bool Zigzag::feed(int8_t dir, uint32_t ms) {
     if (dir == _dir) {
         if (_run < 255) _run++;

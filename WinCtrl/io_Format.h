@@ -92,6 +92,21 @@ void wideNeed(bool need[10], pct_t p);
 // 다음 판단까지 남은 초를 3글자 오른쪽 맞춤으로 ("  8", " 45", "600")
 void waitSecs3(char* out, uint16_t s);
 
+// ------------------------------------------------------------
+//  온도 화면 오른쪽 (2026-12-06). 큰 숫자는 현재 온도, °와 C는 쓰지 않는다.
+//  윗줄 7~11칸 [단계] (자동이면 [---]), 13~15칸 남은 초. 아랫줄 11~15칸 →목표 (없으면 빈칸).
+//  secs: SECS_NONE이면 비움, SECS_UNKNOWN이면 " --". resync면 아랫줄 10~15칸에 RESYNC
+// ------------------------------------------------------------
+const int32_t SECS_NONE = -1, SECS_UNKNOWN = -2;
+const char ARROW_RIGHT = 0x7E;      // HD44780 글자 ROM의 →
+void bigRight(char* r0, char* r1, const char* stage, int32_t secs, int16_t target, bool resync);
+
+// 수동 화면 (2026-12-06): 위치 숫자 바로 뒤(8칸) 상태 글자. 움직이는 중은 blinkOn일 때만 ^ v (깜빡임),
+// 방향을 바꾸려 멈춘 동안은 다음 방향을 깜빡이지 않고, L 리밋, ? 위치 모름, ! 고장
+char manualMark(const WindowStatus& w, bool blinkOn);
+// 수동 화면 윗줄 오른쪽 끝(11~15칸)의 현재 온도 "18.3C", 끊기면 "--.-C"
+void tempC(char* out, int16_t t, bool valid);
+
 // 이번 이동이 끝날 때까지 남은 초 (자동 화면, 2026-11-26). 움직이지 않으면 -1.
 // 내려갈 때는 하강 시간으로 환산하고, 방향 전환 정지 1초를 더한다. 위치를 모르면(원점 잡기) -2
 int32_t moveRemainS(const WindowStatus& w, cs_t upTime, cs_t downTime);

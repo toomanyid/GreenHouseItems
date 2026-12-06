@@ -61,7 +61,8 @@ enum class AlertType : uint8_t {
     MENU_ENTER,       // 설정 메뉴 들어감 (온도제어 멈춤)
     MENU_EXIT,
     MODE_MANUAL,      // 위치 항목을 고름: 수동, 온도제어 멈춤 (스펙 7절)
-    MODE_AUTO         // 온도 항목을 고름: 자동
+    MODE_AUTO,        // 자동: 설정 온도 하나
+    MODE_VAR          // 변온관리: 해 기준 단계와 환기 (2026-12-06)
 };
 
 struct Alert {
@@ -106,6 +107,25 @@ struct TempSettings {
     int16_t  offset;       // 온도 보정값
 };
 
+// 변온관리 (2026-12-06 사용자 결정, 딸기 습도). 시각은 일출·일몰 기준의 분.
+// 하루: 아침(닫고 데움) → 오전 환기 → 낮(dayT) → 오후 환기 → 저녁(eveT) → 밤(닫음)
+struct VarTempSettings {
+    uint8_t  riseMin;      // 일출 보정: 계산한 일출 + 분. 이 하우스에 해가 드는 시각 (하우스 모형도 씀)
+    uint8_t  setMin;       // 일몰 보정: 계산한 일몰 − 분. 밤 시작 (하우스 모형도 씀)
+    uint8_t  amMin;        // 오전 환기: 보정 일출 + 분 (그 전에 amEarly에 닿으면 앞당김)
+    uint8_t  pmMin;        // 오후 환기: 보정 일몰 − 분
+    uint8_t  amOpenS;      // 환기 때 home에서 여는 초 (두 창 모두)
+    uint8_t  pmOpenS;
+    uint8_t  amHoldMin;    // 다 연 뒤 이 분이 지나면 닫음
+    uint8_t  pmHoldMin;
+    int16_t  amDrop;       // 열 때 온도에서 이만큼 떨어지면 닫음 (0.1도)
+    int16_t  pmDrop;
+    int16_t  amEarly;      // 아침에 이 온도에 닿으면 오전 환기 (0.1도)
+    int16_t  dayT;         // 낮 목표 (오전 환기 뒤)
+    int16_t  eveT;         // 저녁 목표 (오후 환기 뒤)
+    int16_t  minT;         // 환기 하한: 시작할 때 이 아래면 환기하지 않음
+};
+
 struct Settings {
     uint16_t       version;
     WindowSettings win[2];
@@ -115,6 +135,7 @@ struct Settings {
     // 제품 구성 (스펙 8절, 2026-11-28). 기본 구성은 MC 없음, 원점 센서 없음, 온도 센서 없음
     bool           relayUse;     // 주 차단 MC 있음. 끄면 MC 자가 점검과 감시를 하지 않는다
     bool           basicAcked;   // 처음 켤 때의 구성 경고를 확인함 (한 번만 보인다)
+    VarTempSettings vt;          // 변온관리 (저장 모양 5, 2026-12-06)
 };
 
 // ============================================================
@@ -174,7 +195,19 @@ struct TempStatus {
     int16_t  q;            // Q* × 1000 (℃/분)
     uint16_t uCmd;         // 개도 명령 × 1000 (두 창 평균)
     uint8_t  flags;        // TempRec.flags
+    // 변온관리 (2026-12-06)
+    uint8_t  mode;         // TEMP_MODE_*
+    uint8_t  vtStage;      // VtStage (변온관리가 아니거나 시계가 없으면 NONE)
+    int16_t  target;       // 지금 목표 (0.1도). TARGET_NONE = 없음 (밤)
+    uint16_t ventLeftS;    // 환기로 열어 둔 동안 닫을 때까지 남은 초. VENT_LEFT_NONE = 아님
+    uint8_t  vtAm, vtPm;   // 오늘 오전/오후 환기: VENT_WAIT, VENT_RUN, VENT_DONE, VENT_SKIP
 };
+const uint8_t  TEMP_MODE_AUTO = 0, TEMP_MODE_MANUAL = 1, TEMP_MODE_VAR = 2;
+const int16_t  TARGET_NONE = -32768;
+const uint16_t VENT_LEFT_NONE = 0xFFFF;
+const uint8_t  VENT_WAIT = 0, VENT_RUN = 1, VENT_DONE = 2, VENT_SKIP = 3;
+// 변온관리 단계. 화면에는 세 글자 [MOR] [AMV] [DAY] [PMV] [EVE] [NGT]
+enum class VtStage : uint8_t { NONE, MOR, AMV, DAY, PMV, EVE, NGT };
 
 // 제어 쪽에서 생긴 에러를 화면 태스크가 에러 저장에 넣도록 넘기는 고리
 const uint8_t EVENT_RING_SIZE = 8;

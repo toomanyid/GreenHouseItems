@@ -43,10 +43,12 @@ struct TempRec {
     int16_t  q;              // 마지막 판단의 Q* × 1000 (℃/분)
     uint16_t uCmd;           // 마지막 판단의 개도 × 1000
     uint8_t  flags;          // 1 돌아감, 2 단순 규칙, 4 한 창, 8 밤, 16 긴급 닫기, 32 RTC, 64 이번에 판단, 128 멈춤
-    uint8_t  mode;           // 비트 0 수동, 1 메뉴 (Dispatcher가 채움), 4~7 기록 모양 번호
+    uint8_t  mode;           // 비트 0 수동, 1 메뉴, 2 변온관리, 3 환기 중 (Dispatcher가 채움), 4~7 기록 모양 번호
 };
 #pragma pack(pop)
-const uint8_t TEMP_REC_VERSION = 1;
+// 기록 모양 번호. 2: 일출·일몰 보정이 해에 들어감, mode 비트 2 변온관리, 3 환기 중 (2026-12-06).
+// 보정 분은 기록에 없으므로 다시 돌릴 때 따로 넣는다 (replay_raw rise= set=)
+const uint8_t TEMP_REC_VERSION = 2;
 const uint32_t TEMP_REC_UPTIME = 0x80000000u;
 
 struct TrParams {
@@ -66,6 +68,10 @@ struct TrParams {
     float emgDrop = 0.5f;            // 긴급 닫기: 30초 동안 이만큼 떨어지면
     uint8_t emgSteps = 3;            // 30초 = 10초 × 3
     uint32_t sunsetLeadS = 7200;     // 해 지기 2시간 전부터 최대 개도를 낮춘다
+    // 일출·일몰 보정 (변온관리 설정, 2026-12-06). 이 하우스에 해가 드는 때는 계산한 일출 + riseShiftMin,
+    // 해가 가려지는 때(밤 시작)는 계산한 일몰 − setShiftMin. 그 밖은 해(S)를 0으로 본다. 0이면 보정 없음
+    uint16_t riseShiftMin = 0;
+    uint16_t setShiftMin = 0;
     float closeBelow = 0.5f;         // 개도 0에서도 설정 − 이만큼 아래면 완전히 닫는다(CLOSE)
     float bOneOn = 0.1f, bOneOff = 0.07f;  // b̂가 이 위면 한 창, 이 아래로 오면 두 창 (바람 없는 b 0.02의 5배. 2026-12-04 기록에서 b̂가 0.07까지 흔들림)
     uint8_t oneWin = 0;              // 한 창일 때 먼저 여는 창
@@ -93,6 +99,7 @@ public:
     void begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma);
     void setSetpoint(int16_t setT10) { _set = setT10 / 10.0f; _setT10 = setT10; }
     void setGamma(float g) { _est.setGamma(g); }
+    void setSunShift(uint16_t riseMin, uint16_t setMin) { _r.riseShiftMin = riseMin; _r.setShiftMin = setMin; }
     // 다음 10초 단계에서 1분을 기다리지 않고 판단한다 (설정 온도를 바꿀 때)
     void decideNow() { _decideNow = true; }
     // 매 주기 (펌웨어 10ms, 시뮬레이터 1초). clockS = RTC 초 (0 = 시계 없음)
@@ -119,6 +126,9 @@ public:
 
 private:
     float openingOf(const WinView& w) const;
+    void  dayRefresh(uint32_t clockS);
+    float sunNow(uint32_t clockS);          // 보정한 해 (S). clockS != 0
+    uint32_t setC() const;                  // 보정한 일몰 (그날 0시부터 초). 해가 지지 않으면 86400
     uint8_t decide(uint32_t now, uint32_t clockS, const WinView v[2], Job jobs[2], bool closeOnly);
     uint8_t makeJobs(float uT, bool closeHard, const WinView v[2], Job jobs[2]);
     void    fillRec(uint32_t now, uint32_t clockS, float Tm, float uAvg, bool paused, bool decided,
@@ -146,7 +156,7 @@ private:
     float _integ = 0;
     float _uNow = 0;
     bool  _one = false;
-    uint32_t _sunsetS = 0, _sunsetDay = 0xFFFFFFFF;
+    uint32_t _sunsetS = 0, _sunriseS = 0, _sunsetDay = 0xFFFFFFFF;
     float _sRef = 0;
     bool  _fallback = false;
     uint32_t _fbUntil = 0;

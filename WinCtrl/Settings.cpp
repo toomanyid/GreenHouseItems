@@ -33,6 +33,24 @@ void defaultsTemp(TempSettings& t) {
     t.offset     = 0;
 }
 
+// 변온관리 기본값 (2026-12-06 사용자 결정). 일출·일몰 보정 30분, 환기는 20초 열고 2도나 3분
+void defaultsVar(VarTempSettings& v) {
+    v.riseMin   = 30;
+    v.setMin    = 30;
+    v.amMin     = 120;
+    v.pmMin     = 120;
+    v.amOpenS   = 20;
+    v.pmOpenS   = 20;
+    v.amHoldMin = 3;
+    v.pmHoldMin = 3;
+    v.amDrop    = 20;
+    v.pmDrop    = 20;
+    v.amEarly   = 200;
+    v.dayT      = 250;
+    v.eveT      = 200;
+    v.minT      = 150;
+}
+
 void defaults(Settings& s) {
     s.version = SETTINGS_VERSION;
     defaultsWindow(s.win[0]);
@@ -42,6 +60,7 @@ void defaults(Settings& s) {
     s.alarmSound = true;
     s.relayUse   = false;     // 기본 구성은 MC 없음 (2026-11-28)
     s.basicAcked = false;
+    defaultsVar(s.vt);
 }
 
 bool fillModelDefaults(WindowSettings& w, Model m) {
@@ -99,8 +118,22 @@ bool validTemp(const TempSettings& t) {
     return true;
 }
 
+static bool minutesOk(uint8_t m) { return m <= RANGE_VT_MIN_MAX && m % RANGE_VT_MIN_STEP == 0; }
+static bool tempOk(int16_t t) { return t >= RANGE_TEMP_MIN && t <= RANGE_TEMP_MAX; }
+
+bool validVar(const VarTempSettings& v) {
+    if (!minutesOk(v.riseMin) || !minutesOk(v.setMin) || !minutesOk(v.amMin) || !minutesOk(v.pmMin)) return false;
+    if (v.amOpenS < RANGE_VT_OPEN_MIN || v.amOpenS > RANGE_VT_OPEN_MAX) return false;
+    if (v.pmOpenS < RANGE_VT_OPEN_MIN || v.pmOpenS > RANGE_VT_OPEN_MAX) return false;
+    if (v.amHoldMin < RANGE_VT_HOLD_MIN || v.amHoldMin > RANGE_VT_HOLD_MAX) return false;
+    if (v.pmHoldMin < RANGE_VT_HOLD_MIN || v.pmHoldMin > RANGE_VT_HOLD_MAX) return false;
+    if (v.amDrop < RANGE_VT_DROP_MIN || v.amDrop > RANGE_VT_DROP_MAX) return false;
+    if (v.pmDrop < RANGE_VT_DROP_MIN || v.pmDrop > RANGE_VT_DROP_MAX) return false;
+    return tempOk(v.amEarly) && tempOk(v.dayT) && tempOk(v.eveT) && tempOk(v.minT);
+}
+
 bool valid(const Settings& s) {
-    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp);
+    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp) && validVar(s.vt);
 }
 
 // ------------------------------------------------------------
@@ -116,19 +149,45 @@ struct SettingsV3 {                 // 2026-11-22 ~ 2026-11-27
     bool           alarmSound;
 };
 
+struct SettingsV4 {                 // 2026-11-28 ~ 2026-12-06
+    uint16_t       version;
+    WindowSettings win[2];          // 3, 4, 5는 같은 모양
+    TempSettings   temp;            // 3, 4, 5는 같은 모양
+    bool           clickSound;
+    bool           alarmSound;
+    bool           relayUse;
+    bool           basicAcked;
+};
+
 // 3 → 4: 구성 항목이 생김. 새 항목은 기본 구성 값(MC 없음, 경고 확인 전)
-void v3to4(const SettingsV3& o, Settings& s) {
+void v3to4(const SettingsV3& o, SettingsV4& s) {
+    Settings d;
+    defaults(d);
+    s.version = 4;
+    s.win[0] = o.win[0];
+    s.win[1] = o.win[1];
+    s.temp = o.temp;
+    s.clickSound = o.clickSound;
+    s.alarmSound = o.alarmSound;
+    s.relayUse = d.relayUse;
+    s.basicAcked = d.basicAcked;
+}
+
+// 4 → 5: 변온관리가 생김. 경고 없이 기본값으로 채운다 (2026-12-06 사용자 결정)
+void v4to5(const SettingsV4& o, Settings& s) {
     defaults(s);
     s.win[0] = o.win[0];
     s.win[1] = o.win[1];
     s.temp = o.temp;
     s.clickSound = o.clickSound;
     s.alarmSound = o.alarmSound;
+    s.relayUse = o.relayUse;
+    s.basicAcked = o.basicAcked;
 }
 }  // namespace
 
-static_assert(sizeof(Settings) <= SETTINGS_RAW_MAX && sizeof(SettingsV3) <= SETTINGS_RAW_MAX,
-              "SETTINGS_RAW_MAX를 늘린다");
+static_assert(sizeof(Settings) <= SETTINGS_RAW_MAX && sizeof(SettingsV3) <= SETTINGS_RAW_MAX
+              && sizeof(SettingsV4) <= SETTINGS_RAW_MAX, "SETTINGS_RAW_MAX를 늘린다");
 
 LoadResult load(const void* raw, size_t n, Settings& out) {
     if (raw == nullptr || n < sizeof(uint16_t)) return LOAD_NONE;
@@ -138,12 +197,19 @@ LoadResult load(const void* raw, size_t n, Settings& out) {
     if (ver == SETTINGS_VERSION) {
         if (n != sizeof(Settings)) return LOAD_NONE;
         memcpy(&s, raw, sizeof(s));
+    } else if (ver == 4) {
+        if (n != sizeof(SettingsV4)) return LOAD_NONE;
+        SettingsV4 o;
+        memcpy(&o, raw, sizeof(o));
+        v4to5(o, s);
     } else if (ver == 3) {
         if (n != sizeof(SettingsV3)) return LOAD_NONE;
         SettingsV3 o;
         memcpy(&o, raw, sizeof(o));
-        v3to4(o, s);
-        // 다음 버전이 생기면: 여기서 4 → 5를 이어 부른다
+        SettingsV4 m;
+        v3to4(o, m);
+        v4to5(m, s);
+        // 다음 버전이 생기면: 5 → 6을 여기와 위에 이어 부른다
     } else {
         return LOAD_NONE;            // 2 이하, 또는 이 펌웨어보다 새 버전
     }

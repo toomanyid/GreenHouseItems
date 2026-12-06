@@ -640,6 +640,29 @@ static void test_settings_load() {
     CHECK(!m.clickSound && m.alarmSound);
     CHECK(!m.relayUse && !m.basicAcked);                       // 새 항목은 기본 구성 값
 
+    CHECK(m.vt.riseMin == 30 && m.vt.dayT == 250 && m.vt.amOpenS == 20);   // 변온관리는 기본값 (3 → 4 → 5)
+
+    // 4 → 5: 변온관리는 경고 없이 기본값, 나머지는 그대로 (2026-12-06)
+    struct V4 { uint16_t version; WindowSettings win[2]; TempSettings temp; bool clickSound; bool alarmSound;
+                bool relayUse; bool basicAcked; };
+    V4 o4;
+    memset(&o4, 0, sizeof(o4));
+    o4.version = 4;
+    o4.win[0] = cur.win[0]; o4.win[1] = cur.win[1];
+    o4.temp = cur.temp; o4.temp.setT = 230;
+    o4.clickSound = true; o4.alarmSound = false; o4.relayUse = true; o4.basicAcked = true;
+    CHECK(SettingsRules::load(&o4, sizeof(o4), m) == SettingsRules::LOAD_MIGRATED);
+    CHECK(m.version == 5 && m.temp.setT == 230 && m.relayUse && m.basicAcked && !m.alarmSound);
+    CHECK(m.vt.riseMin == 30 && m.vt.setMin == 30 && m.vt.amMin == 120 && m.vt.pmMin == 120);
+    CHECK(m.vt.amHoldMin == 3 && m.vt.pmDrop == 20 && m.vt.amEarly == 200 && m.vt.eveT == 200 && m.vt.minT == 150);
+    CHECK(SettingsRules::load(&o4, sizeof(o4) - 1, m) == SettingsRules::LOAD_NONE);
+    Settings badv = cur;
+    badv.vt.amMin = 7;                                          // 5분 단위가 아님
+    CHECK(SettingsRules::load(&badv, sizeof(badv), m) == SettingsRules::LOAD_NONE);
+    badv = cur;
+    badv.vt.amOpenS = 2;
+    CHECK(!SettingsRules::validVar(badv.vt));
+
     old.version = 2;
     CHECK(SettingsRules::load(&old, sizeof(old), m) == SettingsRules::LOAD_NONE);
     Settings newer = cur;
@@ -748,6 +771,204 @@ static void test_auto_state() {
     Fmt::waitSecs3(b, 1200); CHECK(std::memcmp(b, "999", 3) == 0);
 }
 
+
+// ------------------------------------------------------------
+//  변온관리 (2026-12-06): 하루 흐름, 환기 여닫기, 건너뛰는 경우
+// ------------------------------------------------------------
+struct VtRig {
+    VarTemp vt;
+    VarTempSettings s;
+    VarTemp::WinView v[2];
+    uint32_t day0, now = 0;
+    VtRig() {
+        SettingsRules::defaultsVar(s);
+        day0 = Clock::toSeconds({ 2026, 12, 6, 0, 0, 0 });
+        for (int i = 0; i < 2; i++) {
+            v[i] = {};
+            v[i].eligible = true; v[i].posState = PosState::CLOSED; v[i].pos = 0;
+            v[i].home = 500; v[i].limit = 7000;
+        }
+    }
+    VarTemp::Out at(uint32_t tod, int16_t temp, bool menu = false) {
+        now = tod * 1000;                                     // millis는 그날 초와 같게
+        return vt.tick(now, day0 + tod, true, temp, menu, s, v);
+    }
+};
+
+static void test_vartemp_day() {
+    VtRig r;
+    VtDay d = VarTempRules::dayTimes(r.day0 + 43200, r.s);
+    CHECK(d.rise > 7 * 3600 + 20 * 60 && d.rise < 7 * 3600 + 50 * 60);     // 12월 초 일출 7시 반 무렵
+    CHECK(d.set > 17 * 3600 && d.set < 17 * 3600 + 30 * 60);
+    CHECK(d.riseC == d.rise + 1800 && d.setC == d.set - 1800);
+    CHECK(d.am == d.riseC + 7200 && d.pm == d.setC - 7200);
+
+    // 새벽: 밤 (목표 없음, 제어 멈추지 않음)
+    VarTemp::Out o = r.at(5 * 3600, 120);
+    CHECK(o.stage == VtStage::NGT && o.target == TARGET_NONE && !o.pauseReg && o.nJobs == 0);
+    // 새 날로 넘어가면 둘 다 기다림
+    r.day0 += 86400;
+    d = VarTempRules::dayTimes(r.day0 + 43200, r.s);
+    o = r.at(60, 120);
+    CHECK(o.stage == VtStage::NGT && o.am == VENT_WAIT && o.pm == VENT_WAIT);
+    // 보정 일출 뒤: 아침 (제어를 멈추고 닫힌 채 데움). 목표는 앞당김 온도
+    o = r.at(d.riseC + 60, 150);
+    CHECK(o.stage == VtStage::MOR && o.pauseReg && o.target == 200 && o.nJobs == 0);
+    // 20도에 닿으면 오전 환기: 두 창을 home에서 20초 위치로
+    o = r.at(d.riseC + 1800, 200);
+    CHECK(o.stage == VtStage::AMV && o.vent && o.nJobs == 2 && o.am == VENT_RUN);
+    CHECK(o.jobs[0].type == JobType::MOVE && o.jobs[0].target == 2500 && o.jobs[1].target == 2500);
+    // 여는 중 (남은 초 없음), 다 열면 3분 세기
+    r.v[0].moving = r.v[1].moving = true;
+    o = r.at(d.riseC + 1810, 198);
+    CHECK(o.vent && o.ventLeftS == VENT_LEFT_NONE && o.nJobs == 0);
+    r.v[0].moving = r.v[1].moving = false;
+    r.v[0].posState = r.v[1].posState = PosState::VALID; r.v[0].pos = r.v[1].pos = 2500;
+    o = r.at(d.riseC + 1820, 195);
+    CHECK(o.vent && o.ventLeftS == 180);
+    o = r.at(d.riseC + 1880, 190);
+    CHECK(o.vent && o.ventLeftS == 120 && o.stage == VtStage::AMV);
+    // 열 때(20.0)에서 2도 떨어지면 닫고 낮으로 (목표 25도, 제어 다시 돔)
+    o = r.at(d.riseC + 1890, 180);
+    CHECK(!o.vent && o.nJobs == 2 && o.jobs[0].type == JobType::CLOSE && o.am == VENT_DONE);
+    CHECK(o.stage == VtStage::DAY && !o.pauseReg && o.setT == 250 && o.target == 250);
+    // 오전 환기 시각이 지나도 다시 하지 않음
+    o = r.at(d.am + 60, 210);
+    CHECK(o.stage == VtStage::DAY && o.nJobs == 0);
+
+    // 오후 환기: 온도와 상관없이. 15도 위면 연다. 3분 지나면 닫고 저녁(20도)
+    r.v[0].posState = r.v[1].posState = PosState::CLOSED; r.v[0].pos = r.v[1].pos = 0;
+    o = r.at(d.pm, 160);
+    CHECK(o.stage == VtStage::PMV && o.nJobs == 2 && o.pauseReg && o.target == 250);
+    r.v[0].posState = r.v[1].posState = PosState::VALID; r.v[0].pos = r.v[1].pos = 2500;
+    o = r.at(d.pm + 30, 155);                                   // 다 엶: 여기서부터 3분
+    o = r.at(d.pm + 30 + 179, 145);                             // 15도 아래로 내려가도 기다림 (2도 전)
+    CHECK(o.vent && o.ventLeftS == 1);
+    o = r.at(d.pm + 30 + 180, 145);
+    CHECK(!o.vent && o.nJobs == 2 && o.pm == VENT_DONE && o.stage == VtStage::EVE && o.setT == 200);
+    // 보정 일몰 뒤: 밤
+    o = r.at(d.setC + 10, 160);
+    CHECK(o.stage == VtStage::NGT && o.target == TARGET_NONE && !o.pauseReg);
+}
+
+static void test_vartemp_skips() {
+    // 아침에 15도 아래면 오전 환기를 건너뛰고 바로 낮
+    VtRig r;
+    VtDay d = VarTempRules::dayTimes(r.day0, r.s);
+    r.at(60, 100);                                              // 0시: 새 날로 시작
+    VarTemp::Out o = r.at(d.am, 140);
+    CHECK(o.am == VENT_SKIP && o.nJobs == 0 && o.stage == VtStage::DAY);
+
+    // 이미 그만큼 열려 있으면 하지 않음 (한 창만 덜 열렸으면 그 창만)
+    VtRig q;
+    q.at(60, 100);
+    q.v[0].posState = q.v[1].posState = PosState::VALID;
+    q.v[0].pos = 4000; q.v[1].pos = 1000;
+    o = q.at(d.am, 200);
+    CHECK(o.nJobs == 1 && o.jobs[0].window == 1 && o.am == VENT_RUN);
+    VtRig w;
+    w.at(60, 100);
+    w.v[0].posState = w.v[1].posState = PosState::VALID;
+    w.v[0].pos = w.v[1].pos = 3000;
+    o = w.at(d.am, 220);
+    CHECK(o.nJobs == 0 && o.am == VENT_SKIP && o.stage == VtStage::DAY);
+
+    // 켜거나 변온관리로 바꾼 때 이미 지난 환기는 건너뜀 (낮 1시에 시작하면 오전은 건너뛰고 오후는 함)
+    VtRig a;
+    o = a.at(13 * 3600, 230);
+    CHECK(o.am == VENT_SKIP && o.pm == VENT_WAIT && o.stage == VtStage::DAY && o.nJobs == 0);
+    // 메뉴 중에는 새 환기를 시작하지 않는다
+    o = a.at(d.pm, 230, true);
+    CHECK(o.nJobs == 0 && o.stage == VtStage::DAY);
+    o = a.at(d.pm + 5, 230);
+    CHECK(o.nJobs == 2 && o.stage == VtStage::PMV);
+    // 변온관리를 다시 시작하면 하던 환기는 버린다
+    a.vt.reset();
+    o = a.at(d.pm + 10, 230);
+    CHECK(!o.vent && o.pm == VENT_SKIP && o.stage == VtStage::EVE);
+
+    // 보정 분을 바꾸면 그날 시각이 바로 바뀐다
+    VtRig b;
+    b.at(60, 100);
+    b.s.riseMin = 120;
+    o = b.at(d.riseC + 60, 150);                                // 기본(30분)이면 아침이지만 120분이면 아직 밤
+    CHECK(o.stage == VtStage::NGT);
+    VtDay d2 = VarTempRules::dayTimes(b.day0, b.s);
+    CHECK(d2.riseC == d.rise + 7200);
+    CHECK(std::strcmp(VarTempRules::stageName(VtStage::AMV), "AMV") == 0
+          && std::strcmp(VarTempRules::stageName(VtStage::NONE), "---") == 0);
+}
+
+// Dispatcher의 변온관리 모드: 상태와 기록 표시, 자동으로 바꾸면 설정 온도
+static void test_dispatcher_vartemp() {
+    DSim s;
+    Settings st = baseSettings();
+    st.temp.setT = 220;
+    s.tempUa = 12000;                                         // 25.0도
+    s.clockS = Clock::toSeconds({ 2026, 12, 6, 13, 0, 0 });   // 낮 1시: 오전 환기는 지남
+    s.d.begin(Model::W50, st, 0);
+    Alert var = { AlertType::MODE_VAR, 0xFF, Cause::NONE };
+    s.d.alert(var, s.now);
+    s.run(12100);
+    Status status;
+    s.d.fillStatus(status);
+    CHECK(status.temp.mode == TEMP_MODE_VAR && status.temp.vtStage == (uint8_t)VtStage::DAY);
+    CHECK(status.temp.target == 250 && status.temp.vtAm == VENT_SKIP && status.temp.vtPm == VENT_WAIT);
+    TempRec r = {}, last = {};
+    while (s.d.takeTempRec(r)) last = r;
+    CHECK((last.mode & 4) && !(last.mode & 8) && last.setT == 250);
+    // 자동으로: 목표는 설정 온도, 단계 없음
+    Alert aut = { AlertType::MODE_AUTO, 0xFF, Cause::NONE };
+    s.d.alert(aut, s.now);
+    s.run(10000);
+    s.d.fillStatus(status);
+    CHECK(status.temp.mode == TEMP_MODE_AUTO && status.temp.vtStage == (uint8_t)VtStage::NONE && status.temp.target == 220);
+    while (s.d.takeTempRec(r)) last = r;
+    CHECK(!(last.mode & 4) && last.setT == 220);
+    // 변온관리라도 시계가 없으면 자동처럼 설정 온도
+    DSim n;
+    n.tempUa = 12000;
+    n.d.begin(Model::W50, st, 0);
+    n.d.alert(var, n.now);
+    n.run(12100);
+    n.d.fillStatus(status);
+    CHECK(status.temp.mode == TEMP_MODE_VAR && status.temp.vtStage == (uint8_t)VtStage::NONE && status.temp.target == 220);
+}
+
+// 온도 화면 오른쪽과 수동 화면 (2026-12-06)
+static void test_format_screens() {
+    char r0[17], r1[17];
+    std::memset(r0, ' ', 16); std::memset(r1, ' ', 16); r0[16] = r1[16] = 0;
+    Fmt::bigRight(r0, r1, "DAY", 180, 250, false);
+    CHECK(eq(r0 + 6, " [DAY] 180"));
+    CHECK(r1[11] == Fmt::ARROW_RIGHT && eq(r1 + 12, "25.0") && r1[10] == ' ');
+    std::memset(r0, ' ', 16); std::memset(r1, ' ', 16);
+    Fmt::bigRight(r0, r1, "---", 8, 50, false);
+    CHECK(eq(r0 + 6, " [---]   8") && eq(r1 + 12, " 5.0"));
+    std::memset(r0, ' ', 16); std::memset(r1, ' ', 16);
+    Fmt::bigRight(r0, r1, "NGT", Fmt::SECS_NONE, TARGET_NONE, false);       // 밤: 목표 없음
+    CHECK(eq(r0 + 6, " [NGT]    ") && eq(r1 + 9, "       "));
+    std::memset(r0, ' ', 16); std::memset(r1, ' ', 16);
+    Fmt::bigRight(r0, r1, "MOR", Fmt::SECS_UNKNOWN, 200, true);
+    CHECK(eq(r0 + 13, " --") && eq(r1 + 10, "RESYNC"));
+
+    char t[8];
+    Fmt::tempC(t, 183, true);  CHECK(eq(t, "18.3C"));
+    Fmt::tempC(t, -15, true);  CHECK(eq(t, "-1.5C"));
+    Fmt::tempC(t, 183, false); CHECK(eq(t, "--.-C"));
+
+    WindowStatus w = idleWin(PosState::VALID, 9000, 18300);
+    CHECK(Fmt::manualMark(w, true) == ' ');
+    w.state = WinState::MOVING; w.dir = 1;
+    CHECK(Fmt::manualMark(w, true) == '^' && Fmt::manualMark(w, false) == ' ');   // 움직이면 깜빡임
+    w.state = WinState::REVERSE_WAIT; w.dir = 0; w.nextDir = -1;
+    CHECK(Fmt::manualMark(w, true) == 'v' && Fmt::manualMark(w, false) == 'v');   // 방향 바꾸려 멈춤: 깜빡이지 않음
+    w.state = WinState::LIMIT;
+    CHECK(Fmt::manualMark(w, false) == 'L');
+    w = idleWin(PosState::UNKNOWN, 0, 18300);
+    CHECK(Fmt::manualMark(w, false) == '?');
+}
+
 int main() {
     RUN(test_zigzag);
     RUN(test_status_led);
@@ -767,5 +988,9 @@ int main() {
     RUN(test_dispatcher_temp_records);
     RUN(test_dispatcher_sync_and_modes);
     RUN(test_uisim_plant);
+    RUN(test_vartemp_day);
+    RUN(test_vartemp_skips);
+    RUN(test_dispatcher_vartemp);
+    RUN(test_format_screens);
     return finish();
 }

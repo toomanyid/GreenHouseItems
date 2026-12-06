@@ -116,11 +116,12 @@ const uint32_t POS_ACCEL_GAP_MS      = 300;
 const uint8_t  POS_ACCEL_X2_FROM     = 5;
 const uint8_t  POS_ACCEL_X5_FROM     = 8;
 const uint32_t LONG_PRESS_MS         = 3000;
-const uint8_t  PRESS_TURN_STEPS      = 2;     // 누른 채 같은 방향 이만큼 돌리면 자동/수동 선택 (시험, 2026-11-26)
+const uint8_t  PRESS_TURN_STEPS      = 2;     // 누른 채 같은 방향 이만큼 돌리면 모드 한 칸 (변온관리 ↔ 자동 ↔ 수동, 2026-12-06)
 const uint32_t PRESS_TURN_QUIET_MS   = 1000;  // 그렇게 모드를 바꾼 뒤 뗀 때부터 입력 무시
 const uint32_t SPLASH_MS             = 3000;
 const uint32_t BACKLIGHT_OFF_MS      = 300000; // 조작 없이 5분
 const uint32_t BACKLIGHT_ALARM_MS    = 1000;  // 고장, 에러, 비상정지: 1초 켜짐, 1초 꺼짐
+const uint32_t MANUAL_BLINK_MS       = 500;   // 수동 화면: 움직이는 창의 ^ v 깜빡임 (0.5초 켜짐, 0.5초 꺼짐, 2026-12-06)
 // 상태 LED (스펙 7절, 2026-11-26): 부팅 중 계속 켜짐, 정상은 1초마다 0.1초, 에러는 0.2초 켜짐/0.2초 꺼짐
 const uint32_t STATUS_LED_PERIOD_MS  = 1000;
 const uint32_t STATUS_LED_ON_MS      = 100;

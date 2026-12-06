@@ -47,6 +47,30 @@ uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t t
     return step10(now, dtMs, clockS, Tm, uAvg, paused, v, jobs);
 }
 
+void TempRegulator::dayRefresh(uint32_t clockS) {
+    uint32_t day = clockS / 86400;
+    if (day == _sunsetDay) return;
+    _sunsetDay = day;
+    _sunsetS = Sun::sunsetOfDay(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+    _sunriseS = Sun::sunriseOfDay(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+    _deficit = 0;
+}
+
+uint32_t TempRegulator::setC() const {
+    if (_sunsetS >= 86400) return 86400;
+    uint32_t sh = _r.setShiftMin * 60u;
+    return _sunsetS > sh ? _sunsetS - sh : 0;
+}
+
+float TempRegulator::sunNow(uint32_t clockS) {
+    dayRefresh(clockS);
+    uint32_t tod = clockS % 86400;
+    // 보정이 0이면 계산한 해 그대로 (2026-12-06 전과 같은 값)
+    if (_r.riseShiftMin && tod < _sunriseS + _r.riseShiftMin * 60u) return 0;
+    if (_r.setShiftMin && tod >= setC()) return 0;
+    return Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+}
+
 void TempRegulator::setClimate(float beta, float gamma) {
     if (!_started) _est.begin(_ep, _set, beta, gamma);
     else _est.setGamma(gamma);
@@ -60,7 +84,7 @@ uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, floa
     _Tm = Tm;
     float S = 0, hour = 12;
     if (clockS) {
-        S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+        S = sunNow(clockS);
         hour = (clockS % 86400) / 3600.0f;
     }
     if (!_started) {
@@ -109,19 +133,15 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     L = Log();
     L.ms = now; L.Tset = _set; L.uNow = _uNow; L.emergency = closeOnly;
 
-    // 그날의 해 지는 시각
+    // 해 (일출·일몰 보정), 그날의 해 지는 시각(보정)과 그 2시간 전의 해
     float S = 0, hour = 12;
+    uint32_t sunset = 86400;
     if (clockS) {
-        S = Sun::pattern(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
+        S = sunNow(clockS);
         hour = (clockS % 86400) / 3600.0f;
-        uint32_t day = clockS / 86400;
-        if (day != _sunsetDay) {
-            _sunsetDay = day;
-            _sunsetS = Sun::sunsetOfDay(clockS, _ep.latDeg, _ep.lonDeg, _ep.tzH);
-            uint32_t ref = _sunsetS > _r.sunsetLeadS ? _sunsetS - _r.sunsetLeadS : 0;
-            _sRef = Sun::pattern(clockS - clockS % 86400 + ref, _ep.latDeg, _ep.lonDeg, _ep.tzH);
-            _deficit = 0;
-        }
+        sunset = setC();
+        uint32_t ref = sunset > _r.sunsetLeadS ? sunset - _r.sunsetLeadS : 0;
+        _sRef = Sun::pattern(clockS - clockS % 86400 + ref, _ep.latDeg, _ep.lonDeg, _ep.tzH);
     }
     L.S = S;
 
@@ -145,7 +165,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
 
     float uMax = 1;
     uint32_t tod = clockS % 86400;
-    if (clockS && _sunsetS < 86400 && tod + _r.sunsetLeadS >= _sunsetS && _sRef > 0)
+    if (clockS && sunset < 86400 && tod + _r.sunsetLeadS >= sunset && _sRef > 0)
         uMax = clampf(S / _sRef, 0, 1);
     L.uMax = uMax;
 

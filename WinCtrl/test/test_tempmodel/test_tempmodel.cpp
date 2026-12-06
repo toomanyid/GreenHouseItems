@@ -24,6 +24,35 @@ static void test_sun() {
     // 4월 20일 해 지는 시각은 19시 무렵
     uint32_t ss = Sun::sunsetOfDay(at(2026, 4, 20, 10, 0), 36.5f, 127.5f, 9);
     CHECK(ss > 19 * 3600 && ss < 19 * 3600 + 1800);
+    // 동지 해 뜨는 시각은 7시 반 무렵 (2026-12-06)
+    uint32_t sr = Sun::sunriseOfDay(at(2026, 12, 21, 15, 0), 36.5f, 127.5f, 9);
+    CHECK(sr > 7 * 3600 + 20 * 60 && sr < 7 * 3600 + 50 * 60);
+    CHECK(Sun::sinElevation(at(2026, 12, 21, 0, 0) + sr, 36.5f, 127.5f, 9) > 0);
+    CHECK(Sun::sinElevation(at(2026, 12, 21, 0, 0) + sr - 60, 36.5f, 127.5f, 9) <= 0);
+}
+
+// 일출·일몰 보정 (2026-12-06): 보정 일출 전과 보정 일몰 뒤는 해를 0으로 보고 밤처럼 닫는다
+static void test_sun_shift() {
+    TempRegulator::WinView v[2];
+    for (int i = 0; i < 2; i++) { v[i] = {}; v[i].eligible = true; v[i].posState = PosState::VALID;
+                                  v[i].pos = 3000; v[i].home = 500; v[i].limit = 7000; }
+    uint32_t day0 = at(2026, 12, 21, 0, 0);
+    uint32_t sr = Sun::sunriseOfDay(day0, 36.5f, 127.5f, 9);
+    for (int shift = 0; shift <= 1; shift++) {
+        TempRegulator reg;
+        TrParams rp;
+        reg.begin(TmParams(), rp, 2, 5);
+        reg.setSunShift(shift ? 30 : 0, shift ? 30 : 0);
+        reg.setSetpoint(150);
+        Job jobs[2];
+        uint32_t t0 = day0 + sr + 600;                          // 계산한 일출 10분 뒤
+        for (int k = 0; k < 8; k++)
+            reg.step10(k * 10000, 10000, t0 + k * 10, 20.0f, 0.36f, false, v, jobs);
+        TempRec r;
+        reg.takeRec(r);
+        CHECK(((r.flags & 8) != 0) == (shift == 1));          // 보정 30분이면 아직 밤
+    }
+    CHECK(TEMP_REC_VERSION == 2);
 }
 
 // 참값이 일정한 하우스에서 창을 여닫으면 b를 찾아간다
@@ -202,6 +231,7 @@ static void test_replay_same() {
 int main() {
     RUN(test_record_and_climate);
     RUN(test_replay_same);
+    RUN(test_sun_shift);
     RUN(test_sun);
     RUN(test_estimator_finds_b);
     RUN(test_night_closes);
