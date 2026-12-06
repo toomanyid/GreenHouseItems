@@ -152,6 +152,9 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     float uT;
     float T = fb ? _Tm : _est.T();
     L.T = T;
+    // 불감대 안이면 그대로 둔다 (긴급 닫기는 빼고)
+    bool hold = !closeOnly && fabsf(T - (_set + _r.setMargin)) <= _r.band;
+    L.hold = hold;
     if (fb) {
         uT = _uNow;
         if (_Tm >= _set + _r.fbHigh) uT = _uNow + _r.fbStep;
@@ -168,7 +171,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
         float bUp = _est.b() + _r.kSigma * _est.sigmaB();
         float dT = T - To;
         if (dT < _r.dTMin) dT = _r.dTMin;
-        float inew = closeOnly ? _integ : clampf(_integ + ki * e * dtCtl, -_r.iMax, _r.iMax);
+        float inew = (closeOnly || hold) ? _integ : clampf(_integ + ki * e * dtCtl, -_r.iMax, _r.iMax);
         float Q = qff + kp * e + inew;
         float ucmd = Q / (bUp * dT);
         // 한계에 닿아 있고 명령이 바깥 방향이면 적분을 멈춘다
@@ -192,8 +195,10 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     // 열기는 천천히, 닫기는 빠르게
     uT = clampf(uT, _uNow - _r.closeRate * dtCtl, _uNow + _r.openRate * dtCtl);
     if (closeOnly && uT > _uNow) uT = _uNow;
+    if (hold) uT = _uNow;
     L.uCmd = uT;
     _logged = true;
+    if (hold) return 0;
     bool toZero = uT <= 0.0005f && _uNow > 0.0005f;
     bool closeHard = uT <= 0.0005f && T < _set - _r.closeBelow;
     if (fabsf(uT - _uNow) < _r.duMin && !toZero && !closeHard) return 0;

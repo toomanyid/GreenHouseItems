@@ -4,7 +4,8 @@
 // ============================================================
 //  1층: 1602 LCD (HD44780 + PCF8574 I2C 백팩, 주소 0x27 또는 0x3F).
 //  2004 LCD는 백팩의 A0 패드를 이어 주소를 0x26으로 바꿔 구분한다.
-//  지금은 2004에도 위 두 줄에 1602와 같은 16x2 글자를 그린다 (4줄 화면은 미정).
+//  2004에는 위 두 줄에 1602와 같은 16x2 글자를 20칸으로 넓혀 그린다: 줄마다 정한 칸(split) 앞에
+//  빈칸 4개를 넣어 오른쪽 부분을 20칸 끝으로 민다. 아래 두 줄은 비운다 (2026-12-06 사용자 결정).
 //  화면 태스크는 setLine()으로 그림자 버퍼에 쓰고, flush()가 바뀐 글자만 보낸다.
 //  통신이 실패해도 제어에는 영향이 없다. 주기적으로 다시 초기화한다.
 //  사용자 글자 8개(CGRAM)는 setGlyph()로 넣고, 글자 코드 8~15로 쓴다(0은 줄 끝이라 피함).
@@ -20,11 +21,10 @@ public:
     static const uint8_t GLYPH_CODE = 8;           // 사용자 글자 0번의 글자 코드
 
     bool begin(uint8_t sda, uint8_t scl);
-    void setLine(uint8_t row, const char* text);   // 16글자보다 짧으면 빈칸으로 채움
-    // 2004 아래 두 줄(3, 4째 줄, 20글자). 개발 시험용 정보 (2026-11-28). 2004가 아니면 무시한다
-    static const uint8_t DEV_COLS = 20;
-    void setDevLine(uint8_t row, const char* text);
-    bool hasDevRows() const { return _ok && !_oled && _addr == 0x26; }
+    static const uint8_t COLS_2004 = 20;
+    static const uint8_t ROWS_2004 = 4;
+    // 16글자보다 짧으면 빈칸으로 채움. split: 2004에서 이 칸 앞에 빈칸 4개를 넣는다 (16이면 오른쪽 끝에 붙임)
+    void setLine(uint8_t row, const char* text, uint8_t split = COLS);
     void setGlyph(uint8_t slot, const uint8_t rows[8]);   // 사용자 글자 (5x8, 줄마다 아래 5비트). 바뀐 것만 보냄
     void flush();                                   // 바뀐 글자만 보냄
     void setBacklight(bool on);
@@ -48,6 +48,8 @@ private:
     void oledRow(uint8_t row);
     void oledGlyph(uint8_t ch, uint8_t half, uint8_t col[8]) const;
     void writeGlyphs();
+    bool is2004() const { return !_oled && _addr == 0x26; }
+    char cell(uint8_t row, uint8_t col) const;      // 2004 화면의 한 칸 (20x4)
 
     bool    _oled = false;
 
@@ -55,9 +57,8 @@ private:
     bool    _ok = false;
     bool    _bl = true;
     char    _want[ROWS][COLS];
-    char    _shown[ROWS][COLS];
-    char    _devWant[2][DEV_COLS];
-    char    _devShown[2][DEV_COLS];
+    uint8_t _split[ROWS];
+    char    _shown[ROWS_2004][COLS_2004];   // LCD에 보낸 글자 (1602는 16x2만 씀, OLED도 16x2)
     uint8_t _glyph[GLYPHS][8] = {};
     uint8_t _glyphDirty = 0;        // 비트마다 보낼 사용자 글자
     bool    _txErr = false;

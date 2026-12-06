@@ -67,7 +67,7 @@ struct NewCtl {
         // 시험용: 환경 변수로 값 바꾸기 (예: P_Kp=0.2)
 #define ENVF(st, f) if (getenv("P_" #f)) st.f = (float)atof(getenv("P_" #f));
         ENVF(rp, setMargin) ENVF(rp, Kp) ENVF(rp, Ki) ENVF(rp, asym) ENVF(rp, kSigma) ENVF(rp, openRate) ENVF(rp, closeRate)
-        ENVF(rp, duMin) ENVF(rp, bOneOn) ENVF(rp, bOneOff) ENVF(rp, emgDrop) ENVF(rp, iMax)
+        ENVF(rp, duMin) ENVF(rp, bOneOn) ENVF(rp, bOneOff) ENVF(rp, emgDrop) ENVF(rp, iMax) ENVF(rp, band)
         ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0) ENVF(ep, C) ENVF(ep, UA)
         if (getenv("P_ctlS")) rp.ctlMs = (uint32_t)(atof(getenv("P_ctlS")) * 1000);
         r.setSetpoint((int16_t)lround(s.Tset * 10));

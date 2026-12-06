@@ -10,7 +10,6 @@
 #include "../../dev_Sim.h"
 #include "../../Settings.h"
 #include "../../Clock.h"
-#include "../../io_Stats.h"
 
 static bool eq(const char* a, const char* b) {
     bool ok = std::strcmp(a, b) == 0;
@@ -672,48 +671,6 @@ static void test_clock() {
     CHECK(Clock::toSeconds({ 2000, 1, 1, 0, 0, 0 }) == 0);
 }
 
-// 제어 성적: 최근 10분 (2026-11-28). 10분 요약과 PSRAM 원본은 뺐다 (2026-12-03)
-static void test_stats() {
-    Stats st;
-    StatSample x = {};
-    x.active = true; x.setT = 280; x.deadband = 5; x.pos1 = 120; x.pos2 = -1;
-    // 300초는 +0.3도(불감대 안), 300초는 -1.0도(밖)
-    for (int i = 0; i < 300; i++) { x.temp = 283; x.moving = i < 10; x.moveStart = i == 0; st.second(x); }
-    for (int i = 0; i < 300; i++) { x.temp = 270; x.moving = false; x.moveStart = false; st.second(x); }
-    StatRolling r = st.rolling();
-    CHECK(r.n == 600 && r.inBand == 50);
-    CHECK(r.maxOver == 3 && r.maxUnder == -10);
-    CHECK(r.moves == 1 && r.motorS == 10);
-    CHECK(r.rmsC == 73);                                   // sqrt((9+100)/2)=7.38 → 0.73도
-    // 성적에 세지 않는 시간(수동, 센서 끊김)은 빠진다
-    x.active = false; x.temp = 400;
-    for (int i = 0; i < 100; i++) st.second(x);
-    r = st.rolling();
-    CHECK(r.n == 500 && r.maxOver == 3);
-    // 창이 끝에 있어 갈 수 없는 동안은 세지 않는다 (추운데 모두 CLOSE)
-    Stats sat;
-    x.active = true; x.temp = 250; x.saturated = true;
-    for (int i = 0; i < 100; i++) sat.second(x);
-    x.temp = 281; x.saturated = false;
-    for (int i = 0; i < 100; i++) sat.second(x);
-    r = sat.rolling();
-    CHECK(r.n == 100 && r.inBand == 100 && r.rmsC == 10 && r.maxUnder == 1);
-    CHECK(StatMath::isqrt(0) == 0 && StatMath::isqrt(99) == 9 && StatMath::isqrt(100) == 10);
-
-    // 2004 아래 두 줄
-    char l0[21], l1[21];
-    StatRolling rr = {};
-    rr.n = 600; rr.rmsC = 42; rr.inBand = 87; rr.maxOver = 12; rr.maxUnder = -8; rr.moves = 3;
-    Fmt::devLines(l0, l1, true, 9, 5, rr, 234, 1 | 4);
-    CHECK(eq(l0, "09:05 E0.42 B 87 M 3"));
-    CHECK(eq(l1, "+1.2 -0.8 U23.4 1W  "));
-    StatRolling e = {};
-    Fmt::devLines(l0, l1, false, 0, 0, e, 0, 1 | 2);
-    CHECK(eq(l0, "--:-- E-.-- B--- M 0"));
-    CHECK(eq(l1, " -    -   U 0.0 FB  "));
-    CHECK(strlen(l0) == 20 && strlen(l1) == 20);
-}
-
 // 상태 LED: 부팅 중 계속 켜짐, 정상은 1초에 0.1초, 에러는 0.2초 간격 (스펙 7절)
 static void test_status_led() {
     Dispatcher d;
@@ -795,7 +752,6 @@ int main() {
     RUN(test_zigzag);
     RUN(test_status_led);
     RUN(test_clock);
-    RUN(test_stats);
     RUN(test_basic_config);
     RUN(test_settings_load);
     RUN(test_auto_state);

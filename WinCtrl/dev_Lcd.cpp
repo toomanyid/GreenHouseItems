@@ -45,10 +45,10 @@ void Lcd::send(uint8_t value, bool rs) {
 bool Lcd::begin(uint8_t sda, uint8_t scl) {
     Wire.begin(sda, scl, 100000);
     Wire.setTimeOut(20);
-    for (uint8_t r = 0; r < ROWS; r++)
-        for (uint8_t c = 0; c < COLS; c++) { _want[r][c] = ' '; _shown[r][c] = 0; }
-    for (uint8_t r = 0; r < 2; r++)
-        for (uint8_t c = 0; c < DEV_COLS; c++) { _devWant[r][c] = ' '; _devShown[r][c] = ' '; }
+    for (uint8_t r = 0; r < ROWS; r++) {
+        for (uint8_t c = 0; c < COLS; c++) _want[r][c] = ' ';
+        _split[r] = COLS;
+    }
     reinit();
     return _ok;
 }
@@ -64,10 +64,9 @@ void Lcd::reinit(bool clear) {
         else { if (_ok || _addr != 0) _fails++; _ok = false; return; }
     }
     _txErr = false;
+    memset(_shown, 0, sizeof(_shown));      // 전부 다시 쓰게 (2004 아래 두 줄도 빈칸으로 다시)
     if (_oled) {
         oledInit();
-        for (uint8_t r = 0; r < ROWS; r++)
-            for (uint8_t c = 0; c < COLS; c++) _shown[r][c] = 0;
         _ok = !_txErr;
         if (!_ok) _fails++;
         return;
@@ -86,10 +85,6 @@ void Lcd::reinit(bool clear) {
         command(0x01);      // 지움 (주기 초기화에서는 하지 않아 화면이 비지 않는다)
         delay(2);
     }
-    for (uint8_t r = 0; r < ROWS; r++)
-        for (uint8_t c = 0; c < COLS; c++) _shown[r][c] = 0;   // 전부 다시 쓰게
-    for (uint8_t r = 0; r < 2; r++)
-        for (uint8_t c = 0; c < DEV_COLS; c++) _devShown[r][c] = clear ? ' ' : 0;   // 지웠으면 빈칸, 아니면 다시
     _glyphDirty = 0xFF;                                        // 사용자 글자도 다시
     _ok = !_txErr;
     if (!_ok) _fails++;
@@ -125,18 +120,21 @@ void Lcd::writeGlyphs() {
     _glyphDirty = 0;
 }
 
-void Lcd::setDevLine(uint8_t row, const char* text) {
-    if (row >= 2) return;
-    uint8_t c = 0;
-    for (; c < DEV_COLS && text[c]; c++) _devWant[row][c] = text[c];
-    for (; c < DEV_COLS; c++) _devWant[row][c] = ' ';
-}
-
-void Lcd::setLine(uint8_t row, const char* text) {
+void Lcd::setLine(uint8_t row, const char* text, uint8_t split) {
     if (row >= ROWS) return;
     uint8_t c = 0;
     for (; c < COLS && text[c]; c++) _want[row][c] = text[c];
     for (; c < COLS; c++) _want[row][c] = ' ';
+    _split[row] = split > COLS ? COLS : split;
+}
+
+// 2004: 위 두 줄은 16칸 글자의 split 칸 앞에 빈칸 4개, 아래 두 줄은 빈칸
+char Lcd::cell(uint8_t row, uint8_t col) const {
+    if (row >= ROWS) return ' ';
+    uint8_t sp = _split[row];
+    if (col < sp) return _want[row][col];
+    if (col < sp + (COLS_2004 - COLS)) return ' ';
+    return _want[row][col - (COLS_2004 - COLS)];
 }
 
 void Lcd::flush() {
@@ -153,27 +151,19 @@ void Lcd::flush() {
         }
         return;
     }
-    for (uint8_t r = 0; r < ROWS; r++) {
+    // 줄 시작 주소 (DDRAM): 1602 0x00 0x40, 2004 0x00 0x40 0x14 0x54
+    static const uint8_t ROW_ADDR[ROWS_2004] = { 0x00, 0x40, 0x14, 0x54 };
+    bool big = is2004();
+    uint8_t rows = big ? ROWS_2004 : ROWS, cols = big ? COLS_2004 : COLS;
+    for (uint8_t r = 0; r < rows; r++) {
         int8_t cursor = -1;
-        for (uint8_t c = 0; c < COLS; c++) {
-            if (_want[r][c] == _shown[r][c]) { cursor = -1; continue; }
-            if (cursor != (int8_t)c) command((uint8_t)(0x80 | (r ? 0x40 : 0x00) | c));
-            send((uint8_t)_want[r][c], true);
+        for (uint8_t c = 0; c < cols; c++) {
+            char ch = big ? cell(r, c) : _want[r][c];
+            if (ch == _shown[r][c]) { cursor = -1; continue; }
+            if (cursor != (int8_t)c) command((uint8_t)(0x80 | ROW_ADDR[r] | c));
+            send((uint8_t)ch, true);
             if (_txErr) { _ok = false; _fails++; return; }
-            _shown[r][c] = _want[r][c];
-            cursor = (int8_t)(c + 1);
-        }
-    }
-    // 2004 아래 두 줄 (DDRAM 0x14, 0x54)
-    if (!hasDevRows()) return;
-    for (uint8_t r = 0; r < 2; r++) {
-        int8_t cursor = -1;
-        for (uint8_t c = 0; c < DEV_COLS; c++) {
-            if (_devWant[r][c] == _devShown[r][c]) { cursor = -1; continue; }
-            if (cursor != (int8_t)c) command((uint8_t)(0x80 | (r ? 0x54 : 0x14) | c));
-            send((uint8_t)_devWant[r][c], true);
-            if (_txErr) { _ok = false; _fails++; return; }
-            _devShown[r][c] = _devWant[r][c];
+            _shown[r][c] = ch;
             cursor = (int8_t)(c + 1);
         }
     }

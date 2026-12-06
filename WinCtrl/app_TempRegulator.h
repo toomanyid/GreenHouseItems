@@ -60,6 +60,7 @@ struct TrParams {
     float openRate = 0.10f;          // 열기 한 번에 최대 (개도/분)
     float closeRate = 0.50f;         // 닫기 한 번에 최대
     float duMin = 0.015f;            // 이보다 작은 변화는 움직이지 않는다
+    float band = 0.3f;               // 불감대: 목표와의 차이가 이 안이면 창을 그대로 두고 적분도 멈춘다 (2026-12-06 사용자 결정 0.3도, 고정. 모형에서 0.5는 열린 채 추운 시간이 2배)
     uint32_t ctlMs = 60000;          // 제어 명령 주기
     uint32_t estMs = 10000;          // 측정 평균 + 추정기 주기
     float emgDrop = 0.5f;            // 긴급 닫기: 30초 동안 이만큼 떨어지면
@@ -86,7 +87,7 @@ public:
     struct Log {
         uint32_t ms;
         float T, Tset, alpha, b, sigmaB, beta, d, tout, S, uMax, Q, uCmd, uNow;
-        bool  oneWin, fallback, emergency, night;
+        bool  oneWin, fallback, emergency, night, hold;
     };
 
     void begin(const TmParams& ep, const TrParams& rp, float beta0, float gamma);

@@ -14,7 +14,6 @@
 #include "dev_Buzzer.h"
 #include "pins.h"
 #include "io_Debug.h"
-#include "io_Stats.h"
 #include "app_TempRegulator.h"
 #include "io_Net.h"
 #include "dev_Rtc.h"
@@ -172,14 +171,12 @@ private:
     bool     _clockOk = false;
     uint32_t _clockBase = 0, _clockMs = 0, _clockSyncMs = 0;
     mutable DateTime _clkEdit = {};   // 메뉴에서 고치는 중인 시각
-    Stats    _stats;
     uint32_t _secMs = 0;
     uint32_t _statusTextMs = 0;
     uint32_t _recDropSeen = 0;
     // 온도제어의 10초 기록을 제어 태스크에서 받아 플래시에 남긴다 (2026-12-04)
     void drainRecs();
     void logDecision(const TempRec& r) const;
-    bool     _prevMoving = false;
     Status   _dbgPrev = {};
     bool     _dbgHave = false;
     uint32_t _dbgLastSt = 0;
@@ -665,7 +662,7 @@ void Ui::logDecision(const TempRec& r) const {
                   (r.flags & 16) ? " EMERGENCY" : "", jobs[0] ? jobs : " none");
 }
 
-// 1초마다: 성적 한 칸, 제어 태스크에 시각, 온도제어 10초 기록(플래시, 10분마다 모아서), 2004 아래 두 줄
+// 1초마다: 제어 태스크에 시각, 온도제어 10초 기록(플래시, 10분마다 모아서), 텔레그램 /status 글
 void Ui::statsTick(uint32_t now) {
     if (_secMs == 0) { _secMs = now; return; }
     if (now - _secMs < 1000) return;
@@ -673,34 +670,7 @@ void Ui::statsTick(uint32_t now) {
     if (now - _secMs > 5000) _secMs = now;    // 오래 밀렸으면(긴 출력 등) 따라잡지 않는다
     if (now - _clockSyncMs >= 3600000UL) syncClock(now);
 
-    StatSample smp = {};
-    smp.active = _st.temp.found && _st.temp.valid && !_st.temp.paused;   // 자동이고 센서 정상
-    smp.temp = _st.temp.temp;
-    smp.setT = _s.temp.setT;
-    smp.deadband = _s.temp.deadband;
-    bool moving = _st.win[0].dir != 0 || _st.win[1].dir != 0;
-    smp.moving = moving;
-    smp.moveStart = moving && !_prevMoving;
-    _prevMoving = moving;
-    smp.pos1 = posPct(_st.win[0]);
-    smp.pos2 = posPct(_st.win[1]);
-    smp.warn = _log.hasUnacked();
-    // 창이 이미 끝이라 원하는 온도로 갈 수 없음: 추운데 움직일 수 있는 창이 모두 CLOSE,
-    // 더운데 모두 상한 리밋(없으면 top). 움직일 수 있는 창이 없어도 같다
-    {
-        int16_t err = (int16_t)(smp.temp - smp.setT);
-        bool cold = err < -smp.deadband, hot = err > smp.deadband;
-        bool allEnd = true;
-        for (uint8_t i = 0; i < 2; i++) {
-            const WindowStatus& w = _st.win[i];
-            if (!_s.win[i].link || !w.configured || w.state == WinState::FAULT || w.state == WinState::ESTOP) continue;
-            bool atBottom = w.posState == PosState::CLOSED;
-            bool atTop = w.state == WinState::LIMIT || (w.posState == PosState::VALID && w.pos >= w.limit);
-            if (!((cold && atBottom) || (hot && atTop))) allEnd = false;
-        }
-        smp.saturated = (cold || hot) && allEnd;
-    }
-    _stats.second(smp);
+    int16_t pos1 = posPct(_st.win[0]), pos2 = posPct(_st.win[1]);
 
     bool rtc;
     uint32_t stamp = stampNow(now, rtc);
@@ -713,8 +683,8 @@ void Ui::statsTick(uint32_t now) {
         char t[400], tt[8], st[8], p1[8], p2[8], uc[8];
         fmtFixed(tt, sizeof(tt), _st.temp.temp, 10, !(_st.temp.found && _st.temp.valid));
         fmtFixed(st, sizeof(st), _s.temp.setT, 10, false);
-        fmtFixed(p1, sizeof(p1), smp.pos1, 10, smp.pos1 < 0);
-        fmtFixed(p2, sizeof(p2), smp.pos2, 10, smp.pos2 < 0);
+        fmtFixed(p1, sizeof(p1), pos1, 10, pos1 < 0);
+        fmtFixed(p2, sizeof(p2), pos2, 10, pos2 < 0);
         fmtFixed(uc, sizeof(uc), _st.temp.uCmd, 10, false);
         DateTime d = Clock::fromSeconds(sec);
         char when[24];
@@ -728,17 +698,6 @@ void Ui::statsTick(uint32_t now) {
                  (f & 2) ? " 단순 규칙" : ((f & 8) ? " 밤" : ((f & 4) ? " 한 창" : "")), (unsigned long)Store::rawCount());
         Net::setStatusText(t);
     }
-#ifdef WINCTRL_DEVINFO
-    // 2004 아래 두 줄: 시:분과 최근 10분 성적 (개발 시험 빌드만)
-    if (_lcd.hasDevRows()) {
-        DateTime t = {};
-        bool ok = clockNow(now, t);
-        char a[21], b[21];
-        Fmt::devLines(a, b, ok, t.hour, t.minute, _stats.rolling(), _st.temp.uCmd, _st.temp.flags);
-        _lcd.setDevLine(0, a);
-        _lcd.setDevLine(1, b);
-    }
-#endif
 }
 
 struct DumpCtx { const Ui* ui; Out* o; };
@@ -1484,7 +1443,7 @@ void Ui::drawSmall() {
     char line[17];
     for (uint8_t i = 0; i < 2; i++) {
         Fmt::smallLine(line, _st.win[i], (uint8_t)(i + 1), warnFor(i));
-        _lcd.setLine(i, line);
+        _lcd.setLine(i, line, 15);      // 2004: 줄 끝 상태 글자를 20칸 끝으로
     }
 }
 
@@ -1540,8 +1499,9 @@ void Ui::drawBig() {
             }
         }
     }
-    _lcd.setLine(0, r0);
-    _lcd.setLine(1, r1);
+    // 2004: 오른쪽(현재 온도, SL/OP/CL)을 20칸 끝으로, 가운데를 비운다 (2026-12-06)
+    _lcd.setLine(0, r0, 10);
+    _lcd.setLine(1, r1, 10);
 }
 
 // 개별 화면: 윗줄 창1, 아랫줄 창2. 고른 창은 번호 옆에 *. 1+2(둘 다)는 함께 움직이는 창 모두에 *
@@ -1584,7 +1544,7 @@ void Ui::drawWide() {
             memcpy(extra, "CLOSE", 5);
         }
         Fmt::wideLine(line, (uint8_t)(w + 1), v[w], _wide, mine, extra);
-        _lcd.setLine(w, line);
+        _lcd.setLine(w, line, 9);       // 2004: 목표, CLOSE, 상태 글자를 20칸 끝으로
     }
 }
 

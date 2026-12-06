@@ -93,8 +93,8 @@ struct TempSettings {
     bool     sensorAuto;   // 온도 센서 사용: 자동 / 끔
     int16_t  setT;         // 설정 온도 (0.1도)
     // 아래 7개는 옛 온도제어(app_TempControl, 2026-12-04에 지움)의 값. 저장 모양을 지키려고 남겨 두고 쓰지 않는다.
-    // deadband만 개발 빌드의 10분 성적(밴드 안 %)에 쓴다
-    int16_t  deadband;     // 불감대 (0.1도)
+    // 하우스 모형 제어의 불감대는 TrParams::band(0.3도 고정, 2026-12-06)이고 이 칸은 쓰지 않는다
+    int16_t  deadband;     // (안 씀) 불감대 (0.1도)
     uint16_t periodS;      // (안 씀) 판단 주기 (초)
     cs_t     step;         // (안 씀) 한 단계
     cs_t     stepAdd;      // (안 씀) 단계 증가량

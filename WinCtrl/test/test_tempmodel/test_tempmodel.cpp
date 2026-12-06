@@ -122,6 +122,16 @@ static void test_no_clock_fallback() {
     CHECK(g.r.last().fallback);
 }
 
+// 불감대 (0.3도, 2026-12-06): 안이면 창을 그대로, 밖이면 움직인다 (시계 없음 = 단순 규칙으로 본다)
+static void test_deadband_holds() {
+    Rig g(25);
+    for (int i = 0; i < 2; i++) g.v[i].pos = 5000;            // 열린 창
+    CHECK(g.run(0, 300, 24.8f) == 0);                          // 설정 −0.2도: 전에는 20% 닫았다
+    CHECK(g.r.last().hold && g.v[0].pos == 5000);
+    CHECK(g.run(0, 120, 24.6f) > 0);                           // 설정 −0.4도: 닫는다
+    CHECK(!g.r.last().hold && g.v[0].pos < 5000);
+}
+
 // 10초 기록(TempRec)과 월별 평년값
 static void test_record_and_climate() {
     float b0, g0;
@@ -200,5 +210,6 @@ int main() {
     RUN(test_emergency_close);
     RUN(test_invalid_no_jobs);
     RUN(test_no_clock_fallback);
+    RUN(test_deadband_holds);
     return finish();
 }
