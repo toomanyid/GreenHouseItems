@@ -50,7 +50,7 @@ struct FieldDef {
 };
 
 // 창 설정 9개 (스펙 7절, 2026-11-22. 원점 센서 사용은 2026-11-28에 HARDWARE로 옮김). 시간은 bottom 기준: UP bottom→top, DOWN top→bottom, HOME bottom→home
-const uint8_t CAL_PAGES = 6;    // 측정 결과 장 수
+const uint8_t CAL_PAGES = 8;    // 측정 결과 장 수 (2026-12-10: 두 번째 상승, 하강 흘러내림 더함)
 
 enum WinField : uint8_t {
     W_UP, W_DOWN, W_HOMETIME, W_BACKOFF, W_LIMIT, W_IMAXUP, W_IMAXDN,
@@ -501,7 +501,8 @@ static void posText(char* out, const WindowStatus& w, cs_t pos, bool target = fa
 // 바뀔 때마다 한 줄, 움직이는 동안 0.5초마다 한 줄.
 static void detailLog(const Status& st, uint32_t now) {
     static const char* STATE[] = { "IDLE", "HOMING", "MOVING", "CLOSING", "REV_WAIT", "CAL", "LIMIT", "FAULT", "ESTOP" };
-    static const char* PHASE[] = { "-", "DOWN_FIRST", "WAIT_1", "UP", "WAIT_2", "DOWN", "DONE", "FAILED" };
+    static const char* PHASE[] = { "-", "DOWN_FIRST", "WAIT_1", "UP", "WAIT_2", "DOWN", "WAIT_3", "UP2", "WAIT_4",
+                                   "DOWN2", "PAUSE", "DONE", "FAILED" };
     static const char* CAUSE[] = { "-", "OVERLOAD", "NO_CURRENT", "LIMIT_HIT", "DRIVER", "TIMEOUT", "SENSOR", "RELAY",
                                    "HOME_SENSOR", "TEMP_LOST", "TEMP_BAD" };
     struct Last { uint8_t state, phase, fault, calCause; int8_t dir; };
@@ -515,7 +516,7 @@ static void detailLog(const Status& st, uint32_t now) {
         bool changed = memcmp(&cur, &last[i], sizeof cur) != 0;
         if (!changed && !(periodic && (w.dir != 0 || w.state == WinState::CALIBRATING))) continue;
         last[i] = cur;
-        uint8_t ph = cur.phase < 8 ? cur.phase : 0;
+        uint8_t ph = cur.phase < sizeof(PHASE) / sizeof(PHASE[0]) ? cur.phase : 0;
         char pt[20];
         posText(pt, w, w.pos);                     // 모르는 위치는 --.- (안에서 쌓는 숫자는 보이지 않는다)
         Serial.printf("[win%u] %lu.%02lus %s%s dir %+d cal %s %ld.%02lds  I %ldmA max %ldmA  pos %s  fault %s calFail %s%s\n",
@@ -525,10 +526,13 @@ static void detailLog(const Status& st, uint32_t now) {
                       (long)w.currentMa, (long)w.moveMaxMa, pt,
                       cur.fault < 11 ? CAUSE[cur.fault] : "?", cur.calCause < 11 ? CAUSE[cur.calCause] : "?",
                       w.cal.outOfRange ? " OUT_OF_RANGE" : "");
-        if (changed && (w.cal.phase == CalPhase::WAIT_2 || w.cal.phase == CalPhase::DONE || w.cal.phase == CalPhase::FAILED))
-            Serial.printf("[win%u] cal result up %ld cs, down %ld cs, Imax up %ld dn %ld mA, Iavg up %ld dn %ld mA, sensor %d\n",
+        if (changed && (w.cal.phase == CalPhase::WAIT_2 || w.cal.phase == CalPhase::WAIT_3 || w.cal.phase == CalPhase::WAIT_4
+                        || w.cal.phase == CalPhase::DONE || w.cal.phase == CalPhase::FAILED))
+            Serial.printf("[win%u] cal result up %ld cs, down %ld cs, Imax up %ld dn %ld mA, Iavg up %ld dn %ld mA, sensor %d,"
+                          " up2 %ld cs, down with %u stops %ld cs, drift %ld cs/stop\n",
                           i + 1, (long)w.cal.upTime, (long)w.cal.downTime, (long)w.cal.iMaxUp, (long)w.cal.iMaxDn,
-                          (long)w.cal.iAvgUp, (long)w.cal.iAvgDn, w.cal.sensorMode);
+                          (long)w.cal.iAvgUp, (long)w.cal.iAvgDn, w.cal.sensorMode,
+                          (long)w.cal.upTime2, (unsigned)w.cal.pauses, (long)w.cal.downStopRun, (long)w.cal.drift);
     }
 }
 
@@ -2318,10 +2322,17 @@ void Ui::drawMenu() {
         const char* ph = "START";
         switch (w.cal.phase) {
         case CalPhase::DOWN_FIRST: ph = "DOWN"; break;
-        case CalPhase::WAIT_1: case CalPhase::WAIT_2: ph = "WAIT"; break;
+        case CalPhase::WAIT_1: case CalPhase::WAIT_2: case CalPhase::WAIT_3: case CalPhase::WAIT_4: ph = "WAIT"; break;
         case CalPhase::UP: ph = "UP"; break;
         case CalPhase::DOWN: ph = "DOWN"; break;
+        case CalPhase::UP2: ph = "UP2"; break;
         default: break;
+        }
+        char phb[9];
+        if (w.cal.phase == CalPhase::DOWN2 || w.cal.phase == CalPhase::PAUSE) {
+            // 몇 번째로 끊었는지: DN 3/10 (쉬는 동안은 줄 끝 방향 글자가 빈칸)
+            snprintf(phb, sizeof(phb), "DN %u/%u", (unsigned)w.cal.pauses, (unsigned)CAL_PAUSE_COUNT);
+            ph = phb;
         }
         snprintf(l0, sizeof(l0), "CAL W%u %-8s", (unsigned)(_calWin + 1), ph);
         l0[15] = w.dir > 0 ? '^' : (w.dir < 0 ? 'v' : ' ');
@@ -2334,7 +2345,9 @@ void Ui::drawMenu() {
     }
     case Level::CAL_RESULT: {
         // 상승, 하강, 원점(센서로 잰 측정만), 최대 운전 전류(잰 값 × 1.3), 평균 전류, 저장
-        static const char* const NAMES[CAL_PAGES] = { "UP TIME", "DOWN TIME", "HOME TIME", "I MAX", "I AVG", "SAVE" };
+        // 두 번째 상승(확인용)과 한 번 설 때 하강 흘러내림은 보여주기만 하고 저장하지 않는다 (2026-12-10)
+        static const char* const NAMES[CAL_PAGES] = { "UP TIME", "DOWN TIME", "HOME TIME", "I MAX", "I AVG",
+                                                      "UP2", "DRIFT DN", "SAVE" };
         char left[17];
         snprintf(left, sizeof(left), "W%u %s", (unsigned)(_calWin + 1), NAMES[_page]);
         header(l0, left, (uint16_t)(_page + 1), CAL_PAGES);
@@ -2354,6 +2367,13 @@ void Ui::drawMenu() {
             break;
         case 3: Fmt::amps(x, _calRes.iMaxUp); Fmt::amps(y, _calRes.iMaxDn); snprintf(l1, sizeof(l1), "^%s v%s", x, y); break;
         case 4: Fmt::amps(x, _calRes.iAvgUp); Fmt::amps(y, _calRes.iAvgDn); snprintf(l1, sizeof(l1), "^%s v%s", x, y); break;
+        case 5: Fmt::secs2(b, _calRes.upTime2); snprintf(l1, sizeof(l1), " %ss", b); break;
+        case 6: {
+            cs_t d = _calRes.drift < 0 ? -_calRes.drift : _calRes.drift;
+            Fmt::secs2(b, d);
+            snprintf(l1, sizeof(l1), " %s%ss x%u", _calRes.drift < 0 ? "-" : "", b, (unsigned)_calRes.pauses);
+            break;
+        }
         default: strcpy(l1, " PRESS TO SAVE"); break;
         }
         break;

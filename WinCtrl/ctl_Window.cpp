@@ -222,7 +222,9 @@ WindowOutputs Window::tick(const WindowInputs& in) {
     out.duty = _duty;
     out.wantRelay = _dir != 0
         || _state == WinState::REVERSE_WAIT
-        || (_state == WinState::CALIBRATING && (_cal.phase == CalPhase::WAIT_1 || _cal.phase == CalPhase::WAIT_2))
+        || (_state == WinState::CALIBRATING && (_cal.phase == CalPhase::WAIT_1 || _cal.phase == CalPhase::WAIT_2
+                                                || _cal.phase == CalPhase::WAIT_3 || _cal.phase == CalPhase::WAIT_4
+                                                || _cal.phase == CalPhase::PAUSE))
         || (_state == WinState::FAULT && _fPhase != FaultPhase::HOLD);
 
     _lastSensor = in.sensor;
@@ -543,6 +545,13 @@ void Window::onNoCurrent(uint32_t now, SensorState sensor) {
             return;
         }
     }
+    // 끊고 쉬며 내리다 쉬는 동안 bottom까지 흘러내렸으면 다시 출발해도 전류가 없다: bottom으로 본다
+    if (_state == WinState::CALIBRATING && _cal.phase == CalPhase::DOWN2 && _dir < 0 && _cal.pauses > 0) {
+        cut(now);
+        _atLimit = -1;
+        calFinish(0);
+        return;
+    }
     if (_state == WinState::CALIBRATING) { calFail(Cause::NO_CURRENT, now); return; }
     // 전류가 한 번도 흐르지 않았으면 모터가 돌지 않은 것: 쌓인 위치를 시작 자리로 되돌린다
     // 하한도 전류 없이 짐작한 것이면(모터 플러그 빠짐, 24V 없음) 위치를 믿을 수 없다: 모름으로
@@ -576,14 +585,17 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
             _cal.phase = CalPhase::WAIT_2;
             break;
         case CalPhase::DOWN:
-            _cal.downTime = run;                                 // top → bottom
+            _cal.downTime = run;                                 // top → bottom, 쉬지 않고
             _cal.iMaxDn = imax * CAL_IMAX_RATE_X10 / 10;
             _cal.iAvgDn = iavg;
-            _posState = PosState::CLOSED;
-            _pos = 0;
-            _cal.outOfRange = !SettingsRules::calInRange(_cal);
-            _cal.phase = _cal.outOfRange ? CalPhase::FAILED : CalPhase::DONE;
-            _state = WinState::IDLE;
+            _cal.phase = CalPhase::WAIT_3;                       // 흘러내림을 재러 다시 top으로
+            break;
+        case CalPhase::UP2:
+            _cal.upTime2 = run;
+            _cal.phase = CalPhase::WAIT_4;
+            break;
+        case CalPhase::DOWN2:
+            calFinish(run);
             break;
         default:
             break;
@@ -675,6 +687,18 @@ void Window::calAtBottom(SensorState sensor, uint32_t now) {
         _cal.sensorMode = false;
     }
     _cal.phase = CalPhase::WAIT_1;
+}
+
+// 끊고 쉬며 내린 하강이 bottom에 닿음. 끊을 때마다 흘러내린 만큼 모터를 덜 돌렸으므로
+// 한 번 설 때 흘러내림 = (쉬지 않고 내린 하강 시간 − 모터를 돌린 시간 합) ÷ 끊은 횟수 (2026-12-10)
+void Window::calFinish(cs_t lastRun) {
+    _cal.downStopRun = _calSum + lastRun;
+    _cal.drift = _cal.pauses ? (_cal.downTime - _cal.downStopRun) / (cs_t)_cal.pauses : 0;
+    _posState = PosState::CLOSED;
+    _pos = 0;
+    _cal.outOfRange = !SettingsRules::calInRange(_cal);
+    _cal.phase = _cal.outOfRange ? CalPhase::FAILED : CalPhase::DONE;
+    _state = WinState::IDLE;
 }
 
 void Window::raiseFault(Cause c, uint32_t now) {
@@ -836,6 +860,43 @@ void Window::tickCalibrating(const WindowInputs& in) {
             _cal.phase = CalPhase::DOWN;
             _calMark = false;
             startDrive(-1, now);
+        }
+        break;
+    case CalPhase::WAIT_3:
+        _cal.elapsed = 0;
+        if (now - _lastCutMs >= REVERSE_WAIT_MS) {
+            _cal.phase = CalPhase::UP2;
+            startDrive(+1, now);
+        }
+        break;
+    case CalPhase::UP2:
+        _cal.elapsed = runCs();
+        break;
+    case CalPhase::WAIT_4:
+        _cal.elapsed = 0;
+        if (now - _lastCutMs >= REVERSE_WAIT_MS) {
+            _cal.phase = CalPhase::DOWN2;
+            _cal.pauses = 0;
+            _calSum = 0;
+            _calSeg = _cal.downTime / (CAL_PAUSE_COUNT + 1);
+            startDrive(-1, now);
+        }
+        break;
+    case CalPhase::DOWN2:
+        _cal.elapsed = _calSum + runCs();
+        // 구간 끝: 끊고 쉰다. 마지막 구간은 bottom(전류 끊김)까지 간다
+        if (_cal.pauses < CAL_PAUSE_COUNT && _dir < 0 && !_waitRelay && runCs() >= _calSeg) {
+            _calSum += runCs();
+            cut(now);
+            _cal.pauses++;
+            _cal.phase = CalPhase::PAUSE;
+        }
+        break;
+    case CalPhase::PAUSE:
+        _cal.elapsed = _calSum;
+        if (now - _lastCutMs >= CAL_PAUSE_MS) {
+            _cal.phase = CalPhase::DOWN2;
+            startDrive(-1, now);              // 같은 방향이라 방향 전환 정지는 없다
         }
         break;
     default:

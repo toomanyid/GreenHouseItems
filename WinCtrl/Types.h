@@ -141,7 +141,9 @@ struct Settings {
 // ============================================================
 //  상태 복사본 (제어 → 화면, 나중에 통신 쪽도 읽음)
 // ============================================================
-enum class CalPhase : uint8_t { NONE, DOWN_FIRST, WAIT_1, UP, WAIT_2, DOWN, DONE, FAILED };
+// WAIT_3 ~ PAUSE: 하강 흘러내림 재기 (2026-12-10). 다시 top까지 올리고(UP2),
+// 하강 시간을 CAL_PAUSE_COUNT + 1 등분한 자리마다 끊고 쉬며(PAUSE) 내린다(DOWN2)
+enum class CalPhase : uint8_t { NONE, DOWN_FIRST, WAIT_1, UP, WAIT_2, DOWN, WAIT_3, UP2, WAIT_4, DOWN2, PAUSE, DONE, FAILED };
 
 struct CalStatus {
     CalPhase phase;
@@ -154,6 +156,11 @@ struct CalStatus {
     cs_t     upTime, downTime;
     cs_t     sensorRun;    // bottom → 센서 지점 (센서로 잰 측정만, 아니면 CS_EMPTY)
     int32_t  iMaxUp, iMaxDn, iAvgUp, iAvgDn;
+    // 하강 흘러내림 (2026-12-10). 저장하지 않고 보여주기만 한다
+    cs_t     upTime2;      // 두 번째 bottom → top (확인용)
+    cs_t     downStopRun;  // 끊고 쉬며 내린 하강에서 모터를 돌린 시간의 합 (T2)
+    uint8_t  pauses;       // 실제로 끊고 쉰 횟수 (지금 몇 번째인지도 이것으로 보인다)
+    cs_t     drift;        // 한 번 설 때 흘러내림 = (downTime − T2) ÷ pauses. 음수일 수 있다
 };
 
 struct WindowStatus {

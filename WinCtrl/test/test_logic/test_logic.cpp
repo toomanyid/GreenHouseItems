@@ -541,11 +541,13 @@ static void test_uisim_plant() {
     Job j = {};
     j.type = JobType::CALIBRATE; j.source = JobSource::ENCODER; j.window = 0;
     CHECK(d.job(j, now));
-    run(150000);
+    run(250000);                                              // 왕복 두 번과 흘러내림 재기의 쉬는 30초 (2026-12-10)
     d.fillStatus(status);
     CHECK(status.win[0].cal.phase == CalPhase::DONE);
     CHECK(!status.win[0].cal.outOfRange);
     CHECK_NEAR(status.win[0].cal.upTime, SIM_TRAVEL_CS, 3);
+    CHECK_NEAR(status.win[0].cal.upTime2, SIM_TRAVEL_CS, 3);
+    CHECK(status.win[0].cal.pauses == CAL_PAUSE_COUNT);
     CHECK(status.win[0].state == WinState::IDLE);
     CHECK(w[0].pos() == 0);
 }

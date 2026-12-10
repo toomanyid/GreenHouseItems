@@ -22,10 +22,15 @@ struct Plant {
     double  releaseZone = 0;
     int32_t releaseMa = 60;      // 전류 없음 경계(100mA)보다 낮게
     int8_t  latched = 0;         // -1 하한 리밋 눌림, +1 상한 리밋 눌림
+    double  coastDown = 0;       // 내려가다 끊으면 더 흘러내리는 거리 (cs)
+    int8_t  lastDir = 0;
+    uint16_t lastDuty = 0;
 
     void step(int8_t dir, uint16_t duty, uint32_t dtMs) {
         double d = (double)duty * dtMs / 10.0 / 1000.0;   // cs
         if (!connected) return;
+        if (lastDir < 0 && lastDuty > 0 && dir == 0 && u > 0) { u -= coastDown; if (u < 0) u = 0; }
+        lastDir = dir; lastDuty = duty;
         if (latched != 0 && dir == latched) return;
         if (dir > 0) { u += d; if (u > top) u = top; }
         if (dir < 0) { u -= d * downSpeed; if (u < 0) u = 0; }
@@ -575,7 +580,7 @@ static void test_calibration_with_sensor() {
     j.type = JobType::CALIBRATE;
     CHECK(sim.w.submit(j));
     CHECK(sim.runUntil(WinState::CALIBRATING, 3000));
-    for (int i = 0; i < 100000 && sim.w.state() == WinState::CALIBRATING; i++) sim.step();
+    for (int i = 0; i < 200000 && sim.w.state() == WinState::CALIBRATING; i++) sim.step();
     WindowStatus st;
     sim.w.fillStatus(st);
     CHECK(st.cal.phase == CalPhase::DONE);
@@ -605,7 +610,7 @@ static void test_calibration_without_sensor() {
     Job j = {};
     j.type = JobType::CALIBRATE;
     CHECK(sim.w.submit(j));
-    for (int i = 0; i < 100000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
+    for (int i = 0; i < 200000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
                                    || sim.w.state() == WinState::REVERSE_WAIT); i++) sim.step();
     WindowStatus st;
     sim.w.fillStatus(st);
@@ -614,6 +619,92 @@ static void test_calibration_without_sensor() {
     CHECK(st.cal.sensorRun == CS_EMPTY);
     CHECK_NEAR(st.cal.upTime, 20000, 3);
     CHECK_NEAR(st.cal.downTime, 20000, 3);
+}
+
+static void test_calibration_drift() {
+    // 하강 흘러내림 (2026-12-10): 다시 top까지 올리고, 10번 끊고 쉬며 내려 한 번 설 때 흘러내림을 잰다
+    Sim sim;
+    WindowSettings s;
+    SettingsRules::defaultsWindow(s);
+    sim.p.u = 6000;
+    sim.p.coastDown = 50;         // 끊을 때마다 0.5초만큼 더 내려감
+    sim.begin(s);
+    Job j = {};
+    j.type = JobType::CALIBRATE;
+    CHECK(sim.w.submit(j));
+    bool sawPause = false;
+    uint8_t maxPauses = 0;
+    for (int i = 0; i < 200000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
+                                   || sim.w.state() == WinState::REVERSE_WAIT); i++) {
+        sim.step();
+        WindowStatus t;
+        sim.w.fillStatus(t);
+        if (t.cal.phase == CalPhase::PAUSE) {
+            sawPause = true;
+            CHECK(t.dir == 0);
+            CHECK(t.cal.upTime > 0 && t.cal.downTime > 0);   // 쉬지 않고 잰 값은 이미 있다
+        }
+        if (t.cal.pauses > maxPauses) maxPauses = t.cal.pauses;
+    }
+    WindowStatus st;
+    sim.w.fillStatus(st);
+    CHECK(sawPause);
+    CHECK(maxPauses == CAL_PAUSE_COUNT);
+    CHECK(st.cal.phase == CalPhase::DONE);
+    CHECK_NEAR(st.cal.upTime, 20000, 3);
+    CHECK_NEAR(st.cal.upTime2, 20000, 3);
+    CHECK_NEAR(st.cal.downTime, 20000, 3);                 // 쉬지 않은 하강
+    CHECK(st.cal.pauses == CAL_PAUSE_COUNT);
+    CHECK_NEAR(st.cal.drift, 50, 3);                        // 한 번 설 때 0.5초
+    CHECK(sim.w.posState() == PosState::CLOSED);
+    CHECK(sim.w.state() == WinState::IDLE);
+}
+
+static void test_calibration_drift_reaches_bottom() {
+    // 흘러내림이 커서 쉬는 동안 bottom에 닿으면 그때까지 끊은 횟수로 나눈다
+    Sim sim;
+    WindowSettings s;
+    SettingsRules::defaultsWindow(s);
+    sim.p.u = 6000;
+    sim.p.coastDown = 2500;       // 끊을 때마다 25초
+    sim.begin(s);
+    Job j = {};
+    j.type = JobType::CALIBRATE;
+    CHECK(sim.w.submit(j));
+    for (int i = 0; i < 200000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
+                                   || sim.w.state() == WinState::REVERSE_WAIT); i++) sim.step();
+    WindowStatus st;
+    sim.w.fillStatus(st);
+    CHECK(st.cal.phase == CalPhase::DONE);
+    CHECK(st.cal.pauses > 0 && st.cal.pauses < CAL_PAUSE_COUNT);
+    CHECK(st.cal.drift > 1500);
+    CHECK(sim.w.posState() == PosState::CLOSED);
+}
+
+static void test_calibration_stopped_in_pause() {
+    Sim sim;
+    WindowSettings s;
+    SettingsRules::defaultsWindow(s);
+    sim.p.u = 6000;
+    sim.begin(s);
+    Job j = {};
+    j.type = JobType::CALIBRATE;
+    CHECK(sim.w.submit(j));
+    WindowStatus t;
+    for (int i = 0; i < 200000; i++) {
+        sim.step();
+        sim.w.fillStatus(t);
+        if (t.cal.phase == CalPhase::PAUSE) break;
+    }
+    CHECK(t.cal.phase == CalPhase::PAUSE);
+    sim.w.stop(sim.now);
+    sim.step();
+    sim.w.fillStatus(t);
+    CHECK(t.cal.phase == CalPhase::FAILED);
+    CHECK(sim.w.state() == WinState::IDLE);
+    CHECK(sim.w.posState() == PosState::UNKNOWN);
+    sim.run(5000);
+    CHECK(t.dir == 0 && sim.out.dir == 0);                  // 쉬던 자리에서 다시 출발하지 않는다
 }
 
 static void test_calibration_refused_with_limit() {
@@ -940,7 +1031,7 @@ static void test_calibration_limit_release() {
     Job j = {};
     j.type = JobType::CALIBRATE;
     CHECK(sim.w.submit(j));
-    for (int i = 0; i < 100000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
+    for (int i = 0; i < 200000 && (i < 10 || sim.w.state() == WinState::CALIBRATING
                                    || sim.w.state() == WinState::REVERSE_WAIT); i++) sim.step();
     WindowStatus st;
     sim.w.fillStatus(st);
@@ -1047,6 +1138,9 @@ int main() {
     RUN(test_stop_alert);
     RUN(test_calibration_with_sensor);
     RUN(test_calibration_without_sensor);
+    RUN(test_calibration_drift);
+    RUN(test_calibration_drift_reaches_bottom);
+    RUN(test_calibration_stopped_in_pause);
     RUN(test_calibration_refused_with_limit);
     RUN(test_calibration_stopped);
     RUN(test_sensor_dies_while_moving);

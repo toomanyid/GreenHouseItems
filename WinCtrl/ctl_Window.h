@@ -64,6 +64,7 @@ private:
     enum class Known : uint8_t { UNDECIDED, PRESENT, ABSENT };
     void decideAbsentAtBottom(uint32_t now);
     void calAtBottom(SensorState sensor, uint32_t now);
+    void calFinish(cs_t lastRun);              // 끊고 쉬며 내린 하강이 bottom에 닿음: 흘러내림 계산, 끝
 
     enum class Goal : uint8_t { NONE, TARGET, CLOSE };
     enum class HomePhase : uint8_t { DOWN_TO_SENSOR, EXTRA_DOWN, UP, NOSENSOR_DOWN };
@@ -181,6 +182,8 @@ private:
     bool      _calSensor = false;
     bool      _calMark = false;           // 이번 단계에서 센서 전환을 봤는지
     cs_t      _calMarkRun = 0;
+    cs_t      _calSum = 0;                // DOWN2: 앞 구간들에서 모터를 돌린 시간의 합
+    cs_t      _calSeg = 0;                // DOWN2: 한 구간 길이 (하강 시간 ÷ (CAL_PAUSE_COUNT + 1))
 
     // 에러 이벤트
     Cause     _events[4] = {};
