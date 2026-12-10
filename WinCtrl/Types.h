@@ -88,6 +88,7 @@ struct WindowSettings {
     int16_t  maxRunS;      // 최대 구동 시간 초 (-1 = 자동: 상승 시간의 1.2배)
     bool     homeSensAuto; // 원점 센서 사용: 자동(true) / 끔(false, 기본)
     bool     link;         // 위치 동기와 온도제어에 참여 (LINK)
+    cs_t     driftDn;      // 하강 흘러내림: 내려가다 끊으면 더 내려가는 양, 하강 시간 기준 (저장 모양 6, 2026-12-10)
 };
 
 struct TempSettings {

@@ -112,6 +112,7 @@ private:
     void     startUpPass(cs_t base) { _upPassActive = true; _upPassStart = runCs(); _upPassBase = base; }
     bool     limitEnabled() const { return _s.limitPct < PCT_MAX && limitPos() < maxPos(); }
     cs_t     runCs() const        { return (cs_t)(_runRaw / 1000); }
+    cs_t     driftPos() const;    // 하강 흘러내림을 위치 단위(상승 기준)로 (2026-12-10)
 
     uint8_t        _index = 0;
     Model          _model = Model::W50;

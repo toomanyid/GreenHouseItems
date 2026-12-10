@@ -16,6 +16,7 @@ void defaultsWindow(WindowSettings& w) {
     w.maxRunS      = -1;         // 상승 시간의 1.2배
     w.homeSensAuto = false;      // 원점 센서는 기본으로 쓰지 않는다 (2026-11-22)
     w.link         = true;
+    w.driftDn      = 0;          // 하강 흘러내림 없음 (측정하면 채워짐, 2026-12-10)
 }
 
 void defaultsTemp(TempSettings& t) {
@@ -96,6 +97,7 @@ bool validWindow(const WindowSettings& w) {
     if (w.iMaxDn != -1 && (w.iMaxDn < RANGE_IMAX_MIN || w.iMaxDn > RANGE_IMAX_MAX)) return false;
     if (w.maxRunS != -1 && (w.maxRunS < RANGE_MAXRUN_MIN || w.maxRunS > RANGE_MAXRUN_MAX)) return false;
     if (w.limitPct < PCT_MIN || w.limitPct > PCT_MAX) return false;
+    if (w.driftDn < 0 || w.driftDn > RANGE_DRIFT_MAX) return false;
     if (w.homeTime >= 0 && w.upTime >= 0 && w.homeTime >= w.upTime) return false;
     if (w.maxRunS != -1 && w.upTime >= 0 && (cs_t)w.maxRunS * 100 < w.upTime) return false;
     return true;
@@ -141,17 +143,42 @@ bool valid(const Settings& s) {
 //  WindowSettings나 TempSettings의 모양이 바뀌면 그 옛 모양도 여기에 따로 얼려 둔다.
 // ------------------------------------------------------------
 namespace {
+struct WindowSettingsV5 {           // 3, 4, 5의 창 설정 (2026-11-22 ~ 2026-12-09)
+    cs_t     upTime;
+    cs_t     downTime;
+    cs_t     homeTime;
+    cs_t     backoff;
+    cs_t     sensorRun;
+    int16_t  limitPct;
+    int32_t  iMaxUp;
+    int32_t  iMaxDn;
+    int16_t  maxRunS;
+    bool     homeSensAuto;
+    bool     link;
+};
+
+struct SettingsV5 {                 // 2026-12-06 ~ 2026-12-09
+    uint16_t         version;
+    WindowSettingsV5 win[2];
+    TempSettings     temp;          // 3 ~ 6 같은 모양
+    bool             clickSound;
+    bool             alarmSound;
+    bool             relayUse;
+    bool             basicAcked;
+    VarTempSettings  vt;            // 5, 6 같은 모양
+};
+
 struct SettingsV3 {                 // 2026-11-22 ~ 2026-11-27
-    uint16_t       version;
-    WindowSettings win[2];          // 3과 4는 같은 모양
+    uint16_t         version;
+    WindowSettingsV5 win[2];        // 3, 4, 5는 같은 모양
     TempSettings   temp;            // 3과 4는 같은 모양
     bool           clickSound;
     bool           alarmSound;
 };
 
 struct SettingsV4 {                 // 2026-11-28 ~ 2026-12-06
-    uint16_t       version;
-    WindowSettings win[2];          // 3, 4, 5는 같은 모양
+    uint16_t         version;
+    WindowSettingsV5 win[2];        // 3, 4, 5는 같은 모양
     TempSettings   temp;            // 3, 4, 5는 같은 모양
     bool           clickSound;
     bool           alarmSound;
@@ -174,8 +201,10 @@ void v3to4(const SettingsV3& o, SettingsV4& s) {
 }
 
 // 4 → 5: 변온관리가 생김. 경고 없이 기본값으로 채운다 (2026-12-06 사용자 결정)
-void v4to5(const SettingsV4& o, Settings& s) {
-    defaults(s);
+void v4to5(const SettingsV4& o, SettingsV5& s) {
+    Settings d;
+    defaults(d);
+    s.version = 5;
     s.win[0] = o.win[0];
     s.win[1] = o.win[1];
     s.temp = o.temp;
@@ -183,11 +212,41 @@ void v4to5(const SettingsV4& o, Settings& s) {
     s.alarmSound = o.alarmSound;
     s.relayUse = o.relayUse;
     s.basicAcked = o.basicAcked;
+    s.vt = d.vt;
+}
+
+// 5 → 6: 창별 하강 흘러내림이 생김. 0(보정 없음)으로 채운다 (2026-12-10)
+void win5to6(const WindowSettingsV5& o, WindowSettings& w) {
+    w.upTime = o.upTime;
+    w.downTime = o.downTime;
+    w.homeTime = o.homeTime;
+    w.backoff = o.backoff;
+    w.sensorRun = o.sensorRun;
+    w.limitPct = o.limitPct;
+    w.iMaxUp = o.iMaxUp;
+    w.iMaxDn = o.iMaxDn;
+    w.maxRunS = o.maxRunS;
+    w.homeSensAuto = o.homeSensAuto;
+    w.link = o.link;
+    w.driftDn = 0;
+}
+
+void v5to6(const SettingsV5& o, Settings& s) {
+    defaults(s);
+    win5to6(o.win[0], s.win[0]);
+    win5to6(o.win[1], s.win[1]);
+    s.temp = o.temp;
+    s.clickSound = o.clickSound;
+    s.alarmSound = o.alarmSound;
+    s.relayUse = o.relayUse;
+    s.basicAcked = o.basicAcked;
+    s.vt = o.vt;
 }
 }  // namespace
 
 static_assert(sizeof(Settings) <= SETTINGS_RAW_MAX && sizeof(SettingsV3) <= SETTINGS_RAW_MAX
-              && sizeof(SettingsV4) <= SETTINGS_RAW_MAX, "SETTINGS_RAW_MAX를 늘린다");
+              && sizeof(SettingsV4) <= SETTINGS_RAW_MAX && sizeof(SettingsV5) <= SETTINGS_RAW_MAX,
+              "SETTINGS_RAW_MAX를 늘린다");
 
 LoadResult load(const void* raw, size_t n, Settings& out) {
     if (raw == nullptr || n < sizeof(uint16_t)) return LOAD_NONE;
@@ -197,19 +256,28 @@ LoadResult load(const void* raw, size_t n, Settings& out) {
     if (ver == SETTINGS_VERSION) {
         if (n != sizeof(Settings)) return LOAD_NONE;
         memcpy(&s, raw, sizeof(s));
+    } else if (ver == 5) {
+        if (n != sizeof(SettingsV5)) return LOAD_NONE;
+        SettingsV5 o;
+        memcpy(&o, raw, sizeof(o));
+        v5to6(o, s);
     } else if (ver == 4) {
         if (n != sizeof(SettingsV4)) return LOAD_NONE;
         SettingsV4 o;
         memcpy(&o, raw, sizeof(o));
-        v4to5(o, s);
+        SettingsV5 m5;
+        v4to5(o, m5);
+        v5to6(m5, s);
     } else if (ver == 3) {
         if (n != sizeof(SettingsV3)) return LOAD_NONE;
         SettingsV3 o;
         memcpy(&o, raw, sizeof(o));
         SettingsV4 m;
         v3to4(o, m);
-        v4to5(m, s);
-        // 다음 버전이 생기면: 5 → 6을 여기와 위에 이어 부른다
+        SettingsV5 m5;
+        v4to5(m, m5);
+        v5to6(m5, s);
+        // 다음 버전이 생기면: 6 → 7을 여기와 위에 이어 부른다
     } else {
         return LOAD_NONE;            // 2 이하, 또는 이 펌웨어보다 새 버전
     }

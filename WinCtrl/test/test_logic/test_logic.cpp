@@ -628,11 +628,19 @@ static void test_settings_load() {
     CHECK(out.relayUse && out.basicAcked && out.win[0].upTime == 20000);
     CHECK(SettingsRules::load(&cur, sizeof(cur) - 1, out) == SettingsRules::LOAD_NONE);
 
-    struct V3 { uint16_t version; WindowSettings win[2]; TempSettings temp; bool clickSound; bool alarmSound; };
+    // 3 ~ 5의 창 설정 (흘러내림 칸 없음)
+    struct W5 { cs_t upTime, downTime, homeTime, backoff, sensorRun; int16_t limitPct; int32_t iMaxUp, iMaxDn;
+                int16_t maxRunS; bool homeSensAuto, link; };
+    auto toW5 = [](const WindowSettings& w) {
+        W5 o = { w.upTime, w.downTime, w.homeTime, w.backoff, w.sensorRun, w.limitPct, w.iMaxUp, w.iMaxDn,
+                 w.maxRunS, w.homeSensAuto, w.link };
+        return o;
+    };
+    struct V3 { uint16_t version; W5 win[2]; TempSettings temp; bool clickSound; bool alarmSound; };
     V3 old;
     memset(&old, 0, sizeof(old));
     old.version = 3;
-    old.win[0] = cur.win[0]; old.win[1] = cur.win[1];
+    old.win[0] = toW5(cur.win[0]); old.win[1] = toW5(cur.win[1]);
     old.temp = cur.temp; old.temp.setT = 255;
     old.clickSound = false; old.alarmSound = true;
     Settings m;
@@ -645,19 +653,40 @@ static void test_settings_load() {
     CHECK(m.vt.riseMin == 30 && m.vt.dayT == 250 && m.vt.amOpenS == 20);   // 변온관리는 기본값 (3 → 4 → 5)
 
     // 4 → 5: 변온관리는 경고 없이 기본값, 나머지는 그대로 (2026-12-06)
-    struct V4 { uint16_t version; WindowSettings win[2]; TempSettings temp; bool clickSound; bool alarmSound;
+    struct V4 { uint16_t version; W5 win[2]; TempSettings temp; bool clickSound; bool alarmSound;
                 bool relayUse; bool basicAcked; };
     V4 o4;
     memset(&o4, 0, sizeof(o4));
     o4.version = 4;
-    o4.win[0] = cur.win[0]; o4.win[1] = cur.win[1];
+    o4.win[0] = toW5(cur.win[0]); o4.win[1] = toW5(cur.win[1]);
     o4.temp = cur.temp; o4.temp.setT = 230;
     o4.clickSound = true; o4.alarmSound = false; o4.relayUse = true; o4.basicAcked = true;
     CHECK(SettingsRules::load(&o4, sizeof(o4), m) == SettingsRules::LOAD_MIGRATED);
-    CHECK(m.version == 5 && m.temp.setT == 230 && m.relayUse && m.basicAcked && !m.alarmSound);
+    CHECK(m.version == SETTINGS_VERSION && m.temp.setT == 230 && m.relayUse && m.basicAcked && !m.alarmSound);
     CHECK(m.vt.riseMin == 30 && m.vt.setMin == 30 && m.vt.amMin == 120 && m.vt.pmMin == 120);
     CHECK(m.vt.amHoldMin == 3 && m.vt.pmDrop == 20 && m.vt.amEarly == 200 && m.vt.eveT == 200 && m.vt.minT == 150);
     CHECK(SettingsRules::load(&o4, sizeof(o4) - 1, m) == SettingsRules::LOAD_NONE);
+
+    // 5 → 6: 창별 하강 흘러내림이 생김. 0으로 채우고 나머지는 그대로 (2026-12-10)
+    CHECK(m.win[0].driftDn == 0 && m.win[1].driftDn == 0);
+    struct V5 { uint16_t version; W5 win[2]; TempSettings temp; bool clickSound; bool alarmSound;
+                bool relayUse; bool basicAcked; VarTempSettings vt; };
+    V5 o5;
+    memset(&o5, 0, sizeof(o5));
+    o5.version = 5;
+    o5.win[0] = toW5(cur.win[0]); o5.win[1] = toW5(cur.win[1]);
+    o5.win[1].upTime = 15000;
+    o5.temp = cur.temp; o5.clickSound = true; o5.alarmSound = true; o5.relayUse = true; o5.basicAcked = true;
+    o5.vt = cur.vt; o5.vt.dayT = 240;
+    CHECK(SettingsRules::load(&o5, sizeof(o5), m) == SettingsRules::LOAD_MIGRATED);
+    CHECK(m.version == SETTINGS_VERSION && m.win[1].upTime == 15000 && m.vt.dayT == 240 && m.relayUse);
+    CHECK(m.win[0].driftDn == 0 && m.win[1].driftDn == 0);
+    CHECK(SettingsRules::load(&o5, sizeof(o5) - 1, m) == SettingsRules::LOAD_NONE);
+    Settings dr = cur;
+    dr.win[0].driftDn = RANGE_DRIFT_MAX + 1;
+    CHECK(!SettingsRules::validWindow(dr.win[0]));
+    dr.win[0].driftDn = 42;
+    CHECK(SettingsRules::load(&dr, sizeof(dr), m) == SettingsRules::LOAD_OK && m.win[0].driftDn == 42);
     Settings badv = cur;
     badv.vt.amMin = 7;                                          // 5분 단위가 아님
     CHECK(SettingsRules::load(&badv, sizeof(badv), m) == SettingsRules::LOAD_NONE);

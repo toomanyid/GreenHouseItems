@@ -252,12 +252,24 @@ void Window::cut(uint32_t now) {
         _lastCutDir = _dir;
         _lastCutMs = now;
     }
+    // 내려가다 끊으면 조금 더 흘러내린다 (2026-12-10 사용자 관찰: 올라갈 때는 거의 바로 선다).
+    // 잰 흘러내림만큼 위치를 더 내린다. 하한에 닿아 끊긴 때는 부르는 쪽이 bottom(0)으로 고쳐 쓴다
+    if (_dir < 0 && !_waitRelay && _duty > 0 && _posState == PosState::VALID && _state != WinState::CALIBRATING) {
+        _pos -= driftPos();
+        if (_pos < 0) _pos = 0;
+    }
     _dir = 0;
     _duty = 0;
     _waitRelay = false;
     _acc = 0;                 // 정지하면 acc를 비운다
     _upPassActive = false;
     _mon.reset();
+}
+
+cs_t Window::driftPos() const {
+    if (_s.driftDn <= 0) return 0;
+    if (_s.upTime > 0 && _s.downTime > 0) return (cs_t)((int64_t)_s.driftDn * _s.upTime / _s.downTime);
+    return _s.driftDn;
 }
 
 void Window::accumulate(uint32_t dt) {
@@ -339,6 +351,8 @@ void Window::beginGoal(uint32_t now) {
             return;
         }
         if (_target == _pos) { _goal = Goal::NONE; settleIdle(); return; }
+        // 내릴 거리가 흘러내림보다 짧으면 움직이지 않는다 (끊기만 해도 그만큼 내려가므로)
+        if (_target < _pos && _pos - _target < driftPos()) { _goal = Goal::NONE; settleIdle(); return; }
         startState(WinState::MOVING, _target > _pos ? 1 : -1, now);
         return;
     }
@@ -799,7 +813,8 @@ void Window::tickMoving(const WindowInputs& in) {
         }
     }
     if (_dir == 0) return;
-    bool arrived = (_dir > 0 && _pos >= _target) || (_dir < 0 && _pos <= _target);
+    // 내려갈 때는 흘러내림만큼 먼저 끊어 목표에 서게 한다 (2026-12-10)
+    bool arrived = (_dir > 0 && _pos >= _target) || (_dir < 0 && !_waitRelay && _pos - driftPos() <= _target);
     if (arrived) {
         cut(now);
         _goal = Goal::NONE;

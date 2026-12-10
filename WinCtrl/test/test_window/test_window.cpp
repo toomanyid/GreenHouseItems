@@ -707,6 +707,67 @@ static void test_calibration_stopped_in_pause() {
     CHECK(t.dir == 0 && sim.out.dir == 0);                  // 쉬던 자리에서 다시 출발하지 않는다
 }
 
+// 하강 흘러내림을 위치 계산에 넣음 (2026-12-10): 오르내리기를 되풀이해도 위치 오차가 쌓이지 않는다
+static cs_t driftCycleError(cs_t driftSetting, uint8_t downSpeedPct) {
+    Sim sim;
+    WindowSettings s = baseSettings();
+    s.homeSensAuto = false;
+    s.homeTime = 850;
+    s.downTime = 20000 * 100 / downSpeedPct;     // 내려가는 속도가 다르면 하강 시간 기준 흘러내림을 상승 기준으로 바꾼다
+    s.driftDn = driftSetting;
+    sim.p.stuck = 1;
+    sim.p.u = 3000;
+    sim.p.downSpeed = downSpeedPct / 100.0;
+    sim.p.coastDown = 60;                        // 끊을 때마다 0.6초(상승 기준)만큼 더 내려감
+    sim.begin(s);
+    sim.move(10000);
+    CHECK(sim.runUntilIdle(400000));
+    sim.run(1500);
+    for (int i = 0; i < 10; i++) {
+        sim.move(12000);
+        CHECK(sim.runUntilIdle(100000));
+        sim.run(1500);
+        sim.move(9000);
+        CHECK(sim.runUntilIdle(100000));
+        sim.run(1500);
+    }
+    cs_t e = (cs_t)(sim.p.u + 0.5) - sim.w.pos();
+    return e < 0 ? -e : e;
+}
+
+static void test_drift_applied() {
+    cs_t without = driftCycleError(0, 100);
+    CHECK(without > 500);                        // 보정이 없으면 11번 내리며 6초 넘게 어긋남
+    cs_t with = driftCycleError(60, 100);
+    CHECK(with < 20);
+    // 하강이 느린 개폐기: 흘러내림 설정은 하강 시간 기준(0.6초 × 하강/상승)
+    cs_t slow = driftCycleError(60 * 100 / 80, 80);
+    CHECK(slow < 20);
+    // 목표에 서는지: 내려간 뒤 실제 자리 = 목표
+    Sim sim;
+    WindowSettings s = baseSettings();
+    s.homeSensAuto = false;
+    s.homeTime = 850;
+    s.driftDn = 60;
+    sim.p.stuck = 1;
+    sim.p.u = 3000;
+    sim.p.coastDown = 60;
+    sim.begin(s);
+    sim.move(12000);
+    CHECK(sim.runUntilIdle(400000));
+    sim.run(1500);
+    sim.move(8000);
+    CHECK(sim.runUntilIdle(100000));
+    sim.run(100);
+    CHECK_NEAR(sim.p.u, 8000, 5);
+    CHECK_NEAR(sim.w.pos(), 8000, 5);
+    // 흘러내림보다 짧게 내리라면 움직이지 않는다
+    sim.move(7970);
+    sim.run(2000);
+    CHECK(sim.w.state() == WinState::IDLE);
+    CHECK_NEAR(sim.p.u, 8000, 5);
+}
+
 static void test_calibration_refused_with_limit() {
     Sim sim;
     WindowSettings s = baseSettings();
@@ -1139,6 +1200,7 @@ int main() {
     RUN(test_calibration_with_sensor);
     RUN(test_calibration_without_sensor);
     RUN(test_calibration_drift);
+    RUN(test_drift_applied);
     RUN(test_calibration_drift_reaches_bottom);
     RUN(test_calibration_stopped_in_pause);
     RUN(test_calibration_refused_with_limit);

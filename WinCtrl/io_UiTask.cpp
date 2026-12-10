@@ -40,7 +40,8 @@ enum Fmt_ : uint8_t {
     F_MINP,      // 분, "+30m 08:10" (기준 시각 + 분, 오늘 시각)
     F_MINM,      // 분, "-30m 16:45" (기준 시각 − 분)
     F_OPEN,      // 환기 여는 초, "20s 13%/14%" (창마다 백분율)
-    F_MINUTES    // 분, "3m"
+    F_MINUTES,   // 분, "3m"
+    F_TIME2      // 0.01초 단위 시간 "0.42s" (하강 흘러내림, 2026-12-10)
 };
 
 struct FieldDef {
@@ -49,12 +50,12 @@ struct FieldDef {
     uint8_t     fmt;
 };
 
-// 창 설정 9개 (스펙 7절, 2026-11-22. 원점 센서 사용은 2026-11-28에 HARDWARE로 옮김). 시간은 bottom 기준: UP bottom→top, DOWN top→bottom, HOME bottom→home
+// 창 설정 10개 (2026-12-10 DRIFT DN 추가. 스펙 7절, 2026-11-22. 원점 센서 사용은 2026-11-28에 HARDWARE로 옮김). 시간은 bottom 기준: UP bottom→top, DOWN top→bottom, HOME bottom→home
 const uint8_t CAL_PAGES = 8;    // 측정 결과 장 수 (2026-12-10: 두 번째 상승, 하강 흘러내림 더함)
 
 enum WinField : uint8_t {
     W_UP, W_DOWN, W_HOMETIME, W_BACKOFF, W_LIMIT, W_IMAXUP, W_IMAXDN,
-    W_MAXRUN, W_LINK, W_COUNT
+    W_MAXRUN, W_LINK, W_DRIFT, W_COUNT
 };
 const FieldDef WIN_FIELDS[W_COUNT] = {
     { "UP TIME",   RANGE_TIME_MIN, RANGE_TIME_MAX, CS_STEP, F_TIME },
@@ -66,6 +67,7 @@ const FieldDef WIN_FIELDS[W_COUNT] = {
     { "I MAX DN",  RANGE_IMAX_MIN, RANGE_IMAX_MAX, 100, F_AMPS },
     { "MAX RUN",   RANGE_MAXRUN_MIN, RANGE_MAXRUN_MAX, 1, F_MAXRUN },
     { "LINK",      0, 1, 1, F_ONOFF },
+    { "DRIFT DN",  0, RANGE_DRIFT_MAX, 1, F_TIME2 },   // 하강 흘러내림, 측정으로 채워짐 (2026-12-10)
 };
 
 enum TempField : uint8_t {
@@ -1832,6 +1834,7 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         case W_IMAXUP: return w.iMaxUp;
         case W_IMAXDN: return w.iMaxDn;
         case W_MAXRUN: return w.maxRunS;
+        case W_DRIFT: return w.driftDn;
         default: return w.link ? 1 : 0;
         }
     }
@@ -1898,6 +1901,7 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         case W_IMAXUP: w.iMaxUp = v; break;
         case W_IMAXDN: w.iMaxDn = v; break;
         case W_MAXRUN: w.maxRunS = (int16_t)v; break;
+        case W_DRIFT: w.driftDn = v; break;
         default: w.link = v != 0; break;
         }
         return;
@@ -1931,6 +1935,8 @@ void Ui::fmtField(char* out, uint8_t i, int32_t v) const {
     switch (f.fmt) {
     case F_TIME:
         Fmt::secs(b, v, 5); snprintf(out, 16, "%ss", b); break;
+    case F_TIME2:
+        Fmt::secs2(b, v); snprintf(out, 16, "%ss", b); break;
     case F_PCT:
         if (v >= PCT_MAX) strcpy(out, "OFF");
         else { Fmt::pct4(b, (pct_t)v); snprintf(out, 16, "%s", b[0] == ' ' ? b + 1 : b); }
@@ -2079,6 +2085,8 @@ void Ui::saveCalibration(uint32_t now) {
     ws.downTime = _calRes.downTime;          // top → bottom
     ws.iMaxUp = _calRes.iMaxUp;              // 잰 값 × 1.3
     ws.iMaxDn = _calRes.iMaxDn;
+    // 한 번 설 때 하강 흘러내림. 음수(다시 출발이 더 느림)는 0으로, 범위를 넘으면 끝값으로 (2026-12-10)
+    ws.driftDn = _calRes.drift < 0 ? 0 : (_calRes.drift > RANGE_DRIFT_MAX ? RANGE_DRIFT_MAX : _calRes.drift);
     if (_calRes.sensorMode) {                // 센서로 잰 측정은 원점 시간을 계산해 넣는다
         ws.sensorRun = _calRes.sensorRun;
         SettingsRules::recomputeHomeTime(ws);
@@ -2092,8 +2100,9 @@ void Ui::saveCalibration(uint32_t now) {
     Store::saveSettings(_s);
     pushSettings((uint8_t)(1 << w), (uint8_t)(1 << w));
     _snd.play(Snd::COMMIT);
-    Serial.printf("[set] saved W%u calibration: up %ld cs, down %ld cs, Imax up %ld dn %ld mA\n",
-                  (unsigned)(w + 1), (long)ws.upTime, (long)ws.downTime, (long)ws.iMaxUp, (long)ws.iMaxDn);
+    Serial.printf("[set] saved W%u calibration: up %ld cs, down %ld cs, Imax up %ld dn %ld mA, drift dn %ld cs\n",
+                  (unsigned)(w + 1), (long)ws.upTime, (long)ws.downTime, (long)ws.iMaxUp, (long)ws.iMaxDn,
+                  (long)ws.driftDn);
     // 측정은 리밋을 풀어야 시작하므로 끝나면 다시 넣으라고 안내한다
     message("SAVED", "SET LIMIT AGAIN", now, true, Level::TOP);
 }
@@ -2345,7 +2354,7 @@ void Ui::drawMenu() {
     }
     case Level::CAL_RESULT: {
         // 상승, 하강, 원점(센서로 잰 측정만), 최대 운전 전류(잰 값 × 1.3), 평균 전류, 저장
-        // 두 번째 상승(확인용)과 한 번 설 때 하강 흘러내림은 보여주기만 하고 저장하지 않는다 (2026-12-10)
+        // 두 번째 상승은 확인용이라 저장하지 않는다. 하강 흘러내림은 저장해 위치 계산에 쓴다 (2026-12-10)
         static const char* const NAMES[CAL_PAGES] = { "UP TIME", "DOWN TIME", "HOME TIME", "I MAX", "I AVG",
                                                       "UP2", "DRIFT DN", "SAVE" };
         char left[17];

@@ -13,7 +13,8 @@
 //   3: 위치를 bottom 기준으로 (2026-11-22). 2 이하는 읽지 않음
 //   4: MC 사용, 구성 경고 확인 추가 (2026-11-28)
 //   5: 변온관리 추가 (2026-12-06). 옛 설정에서 옮기면 변온관리는 기본값
-const uint16_t SETTINGS_VERSION = 5;
+//   6: 창별 하강 흘러내림(driftDn) 추가 (2026-12-10). 옛 설정에서 옮기면 0
+const uint16_t SETTINGS_VERSION = 6;
 const size_t   SETTINGS_RAW_MAX = 512;    // 저장된 바이트를 읽을 버퍼 크기 (옛 모양 포함)
 
 // 범위 (내부 단위)
@@ -25,6 +26,7 @@ const int32_t RANGE_IMAX_MIN    = 300;     // 최대 운전 전류 300~30000mA
 const int32_t RANGE_IMAX_MAX    = 30000;
 const int16_t RANGE_MAXRUN_MIN  = 10;      // 최대 구동 시간 10~1200초
 const int16_t RANGE_MAXRUN_MAX  = 1200;
+const cs_t    RANGE_DRIFT_MAX   = 500;     // 하강 흘러내림 0.00~5.00초 (2026-12-10)
 // 변온관리 (2026-12-06)
 const uint8_t RANGE_VT_MIN_MAX  = 120;     // 보정, 환기 시각 0~120분 (5분 단위)
 const uint8_t RANGE_VT_MIN_STEP = 5;
