@@ -50,6 +50,8 @@ static void test_format_values() {
     Fmt::splashTop(b, "WIN CTRL", 0, 9); CHECK(eq(b, "WIN CTRL   00.09"));
     Fmt::splashTop(b, "WIN CTRL", 0, 90); CHECK(eq(b, "WIN CTRL   00.90"));
     Fmt::splashTop(b, "WIN CTRL", 1, 1);  CHECK(eq(b, "WIN CTRL   01.01"));
+    Fmt::splashTop(b, "WIN CTRL", 1, 0); CHECK(eq(b, "WIN CTRL   01.00"));
+    Fmt::splashTop(b, "WIN CTRL", 1, 12); CHECK(eq(b, "WIN CTRL   01.12"));
 
     // 위치는 백분율로만 (스펙 3절): 0.0 CLOSE(bottom), 1.0 = home, 99.9 = top
     CHECK(Fmt::winPct(idleWin(PosState::VALID, 2000, 15000, 2000)) == 10);
