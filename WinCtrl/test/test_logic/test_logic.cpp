@@ -339,7 +339,10 @@ static void test_dispatcher_estop_and_relay() {
     s.run(200);
     CHECK(s.out.fetA == false && s.out.fetB == false);       // 비상정지는 유지 시간 없이 MC를 뗀다
     s.estopMv = 24000;
-    s.run(50);
+    s.run(900);
+    s.d.fillStatus(status);
+    CHECK(status.estop && status.win[1].state == WinState::ESTOP);   // 풀림은 1초 이어져야 받는다
+    s.run(200);
     s.d.fillStatus(status);
     CHECK(!status.estop && status.win[1].state == WinState::IDLE);   // 위치 찾기를 허락하기 전(모드를 모름)에는 그대로
     s.run(2000);
@@ -1083,6 +1086,33 @@ static void test_dispatcher_find_after_estop() {
     CHECK_NEAR(s.p[0].u, 6000, 60);
 }
 
+// 비상정지 선이 떨림: 처음 눌림에 멈추고, 풀림이 1초 이어질 때까지 모터를 켜지 않는다 (2026-12-12)
+static void test_dispatcher_estop_chatter() {
+    DSim s;
+    s.p[0].u = 6000;
+    s.d.begin(Model::W50, fieldSettings(), 0);
+    Alert man = { AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
+    s.d.alert(man, 0);
+    s.run(10000);
+    CHECK(s.out.dir[0] < 0);                                 // 위치를 찾으러 내려가는 중
+    s.estopMv = 0;
+    s.run(50);
+    CHECK(s.out.dir[0] == 0);                                // 눌림은 바로
+    bool ran = false;
+    for (int k = 0; k < 100; k++) {                          // 0.1초와 0.9초 풀림을 섞어 떨림
+        s.estopMv = 24000;
+        for (uint32_t t = 0; t < (k % 2 ? 900u : 100u); t += CONTROL_PERIOD_MS) { s.step(); if (s.out.dir[0]) ran = true; }
+        s.estopMv = 0;
+        for (int t = 0; t < 2; t++) { s.step(); if (s.out.dir[0]) ran = true; }   // 20ms만 눌려도 풀림을 처음부터 다시 센다
+    }
+    CHECK(!ran);
+    s.estopMv = 24000;
+    s.run(5000);
+    CHECK(s.out.dir[0] < 0);                                 // 풀린 채 있으면 이어서 찾는다
+    s.run(200000);
+    CHECK_NEAR(s.p[0].u, 6000, 60);
+}
+
 // 온도 센서가 끊기면 온도제어가 움직이던 창을 그 자리에 세우고 경고. 돌아오면 다시 조절. 켤 때 없던 센서도
 static void test_dispatcher_temp_lost_stops() {
     DSim s;
@@ -1125,6 +1155,7 @@ static void test_dispatcher_temp_lost_stops() {
 int main() {
     RUN(test_dispatcher_find_at_boot);
     RUN(test_dispatcher_find_after_estop);
+    RUN(test_dispatcher_estop_chatter);
     RUN(test_dispatcher_temp_lost_stops);
     RUN(test_zigzag);
     RUN(test_status_led);

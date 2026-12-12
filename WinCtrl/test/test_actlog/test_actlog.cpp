@@ -167,7 +167,7 @@ static void test_flow() {
     r.d.job(j, r.now);
     r.run(1000);
     r.estopMv = 24000;
-    r.run(1000);
+    r.run(1500);
     CHECK(r.next("W2", "시도: 사용자") && r.next("비상정지 눌림") && r.next("W2", "끊음: 비상정지") && r.next("W2", "끝: 비상정지로 멈춤"));
     CHECK(r.next("W2", "거절: 사용자의 이동, 비상정지로 멈춤") && r.next("비상정지 풀림"));
 

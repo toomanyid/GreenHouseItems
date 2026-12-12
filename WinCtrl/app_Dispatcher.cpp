@@ -166,8 +166,8 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
     _lastEstopMv = in.estopMv;
     if (_relayRestart) { _relayRestart = false; _relay.begin(now); }
 
-    // 비상정지: 버튼 뒤 전압이 없음
-    bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, ESTOP_DEBOUNCE_MS);
+    // 비상정지: 버튼 뒤 전압이 없음. 눌림은 바로 받고, 풀림은 1초 동안 이어져야 받는다 (2026-12-12 사용자 결정)
+    bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, _estop.value() ? ESTOP_RELEASE_MS : ESTOP_DEBOUNCE_MS);
     if (pressed != _logEstop) { _logEstop = pressed; note(Act::ESTOP, pressed, 0, 0, in.estopMv); }
     bool wasEstop = _w[0].state() == WinState::ESTOP || _w[1].state() == WinState::ESTOP;
     for (uint8_t i = 0; i < 2; i++) {
