@@ -111,23 +111,49 @@ uint16_t bumpBootCount() {
     return n;
 }
 
-// ---------------- 온도제어 10초 기록 ----------------
+// ---------------- 온도제어 30초 기록 ----------------
 static bool     s_fsOk = false;
 static uint32_t s_first = 0, s_last = 0;          // 남아 있는 파일 번호 (s_first ~ s_last)
 static uint32_t s_lastN = 0;                       // 마지막 파일의 건수
 static TempRec  s_pend[RAW_BATCH];
 static uint8_t  s_pendN = 0;
-static const char* RAW_IDX = "/t.idx";
+static const char* RAW_IDX = "/m.idx";
 
-static void chunkName(uint32_t k, char* out) { snprintf(out, 16, "/t%lu.bin", (unsigned long)k); }
+static void chunkName(uint32_t k, char* out) { snprintf(out, 16, "/m%lu.bin", (unsigned long)k); }
 
-static bool saveIdx() {
-    File x = LittleFS.open(RAW_IDX, "w");
+static bool saveRange(const char* name, uint32_t first, uint32_t last) {
+    File x = LittleFS.open(name, "w");
     if (!x) return false;
-    uint32_t v[2] = { s_first, s_last };
+    uint32_t v[2] = { first, last };
     bool ok = x.write((const uint8_t*)v, sizeof(v)) == sizeof(v);
     x.close();
     return ok;
+}
+
+static bool saveIdx() { return saveRange(RAW_IDX, s_first, s_last); }
+
+static bool loadRange(const char* name, uint32_t maxFiles, uint32_t& first, uint32_t& last) {
+    File f = LittleFS.open(name, "r");
+    if (!f) return false;
+    uint32_t v[2];
+    bool ok = f.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] <= v[1] && v[1] - v[0] < maxFiles;
+    f.close();
+    if (ok) { first = v[0]; last = v[1]; }
+    return ok;
+}
+
+// 옛 모양의 기록 파일들을 지운다 (번호 목록 idx, 이름 모양 fmt). 목록이 없으면(아직 한 파일) 0번만
+static void removeOld(const char* idx, const char* prefix, const char* what) {
+    uint32_t a = 0, b = 0;
+    loadRange(idx, 1000, a, b);
+    bool any = false;
+    for (uint32_t k = a; k <= b; k++) {
+        char nm[16];
+        snprintf(nm, sizeof(nm), "/%s%lu.bin", prefix, (unsigned long)k);
+        if (LittleFS.exists(nm)) { LittleFS.remove(nm); any = true; }
+    }
+    if (LittleFS.exists(idx)) LittleFS.remove(idx);
+    if (any) Serial.printf("[raw] old %s records removed\n", what);
 }
 
 bool rawBegin() {
@@ -136,33 +162,16 @@ bool rawBegin() {
     // 옛 기록 (10분 요약 2026-11-28 ~ 12-03)
     if (LittleFS.exists("/st.bin")) LittleFS.remove("/st.bin");
     if (LittleFS.exists("/st.idx")) LittleFS.remove("/st.idx");
-    // 옛 30초 원본 (2026-12-03 ~ 12-04): /r<k>.bin, /raw.idx
-    File o = LittleFS.open("/raw.idx", "r");
-    if (o) {
-        uint32_t v[2];
-        bool ok = o.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] <= v[1] && v[1] - v[0] < 1000;
-        o.close();
-        if (ok) for (uint32_t k = v[0]; k <= v[1]; k++) {
-            char nm[16];
-            snprintf(nm, sizeof(nm), "/r%lu.bin", (unsigned long)k);
-            if (LittleFS.exists(nm)) LittleFS.remove(nm);
-        }
-        LittleFS.remove("/raw.idx");
-        Serial.println("[raw] old 30 s records removed");
-    }
+    removeOld("/raw.idx", "r", "30 s");            // 2026-12-03 ~ 12-04
+    removeOld("/t.idx", "t", "10 s");              // 2026-12-04 ~ 12-12
     s_first = s_last = 0; s_lastN = 0;
-    File f = LittleFS.open(RAW_IDX, "r");
-    if (f) {
-        uint32_t v[2];
-        if (f.read((uint8_t*)v, sizeof(v)) == sizeof(v) && v[0] <= v[1] && v[1] - v[0] < RAW_CHUNKS) { s_first = v[0]; s_last = v[1]; }
-        f.close();
-    }
+    loadRange(RAW_IDX, RAW_CHUNKS, s_first, s_last);
     char nm[16];
     chunkName(s_last, nm);
     File c = LittleFS.open(nm, "r");
     if (c) { s_lastN = (uint32_t)(c.size() / sizeof(TempRec)); c.close(); }
-    Serial.printf("[raw] flash records %lu (cap %lu = %lu days, 10 s each), FS used %lu/%lu bytes\n",
-                  (unsigned long)rawCount(), (unsigned long)RAW_CAP, (unsigned long)(RAW_CAP / 8640),
+    Serial.printf("[raw] flash records %lu (cap %lu = %lu days, 30 s each), FS used %lu/%lu bytes\n",
+                  (unsigned long)rawCount(), (unsigned long)RAW_CAP, (unsigned long)(RAW_CAP / (RAW_PER_HOUR * 24)),
                   (unsigned long)LittleFS.usedBytes(), (unsigned long)LittleFS.totalBytes());
     return true;
 }
@@ -224,6 +233,93 @@ void rawEach(uint32_t n, void (*fn)(const TempRec&, void*), void* ctx) {
         }
     }
     for (uint8_t i = (uint8_t)(n < s_pendN ? s_pendN - n : 0); i < s_pendN; i++) fn(s_pend[i], ctx);
+}
+
+// ---------------- 동작 로그 (2026-12-12) ----------------
+static uint32_t s_lf = 0, s_ll = 0;                // 남아 있는 파일 번호
+static uint32_t s_lBytes = 0;                      // 마지막 파일의 크기
+static const char* LOG_IDX = "/l.idx";
+
+static void logName(uint32_t k, char* out) { snprintf(out, 16, "/l%lu.txt", (unsigned long)k); }
+
+bool logBegin() {
+    s_lf = s_ll = 0;
+    s_lBytes = 0;
+    if (!s_fsOk) return false;
+    loadRange(LOG_IDX, LOG_CHUNKS, s_lf, s_ll);
+    char nm[16];
+    logName(s_ll, nm);
+    File f = LittleFS.open(nm, "r");
+    if (f) { s_lBytes = (uint32_t)f.size(); f.close(); }
+    Serial.printf("[log] action log %lu bytes in %lu files (max %lu)\n", (unsigned long)logBytes(),
+                  (unsigned long)(s_ll - s_lf + 1), (unsigned long)LOG_CHUNKS);
+    return true;
+}
+
+bool logAppend(const char* s, size_t n) {
+    if (!s_fsOk) return false;
+    if (n == 0) return true;
+    char nm[16];
+    if (s_lBytes && s_lBytes + n > LOG_CHUNK) {
+        s_ll++;
+        s_lBytes = 0;
+        logName(s_ll, nm);
+        if (LittleFS.exists(nm)) LittleFS.remove(nm);     // 목록을 못 쓴 채 꺼졌던 흔적
+        if (s_ll - s_lf >= LOG_CHUNKS) {
+            logName(s_lf, nm);
+            LittleFS.remove(nm);
+            s_lf++;
+        }
+        if (!saveRange(LOG_IDX, s_lf, s_ll)) return false;
+    }
+    logName(s_ll, nm);
+    File f = LittleFS.open(nm, "a");
+    if (!f) return false;
+    size_t w = f.write((const uint8_t*)s, n);
+    f.close();
+    s_lBytes += (uint32_t)w;
+    return w == n;
+}
+
+uint32_t logBytes() { return (s_ll - s_lf) * LOG_CHUNK + s_lBytes; }
+
+static bool dated(const char* l) { return l[0] >= '0' && l[0] <= '9'; }
+
+void logEach(const char* from, const char* until, void (*fn)(const char* line, size_t n, void*), void* ctx) {
+    if (!s_fsOk) return;
+    size_t nf = strlen(from), nu = strlen(until);
+    char nm[16];
+    // 시작할 파일: 뒤에서부터 첫 줄이 from보다 앞선 파일을 찾는다 (전부 읽지 않게)
+    uint32_t k = s_ll;
+    while (nf && k > s_lf) {
+        char head[24] = {};
+        logName(k, nm);
+        File f = LittleFS.open(nm, "r");
+        if (f) { f.read((uint8_t*)head, sizeof(head) - 1); f.close(); }
+        if (dated(head) && strncmp(head, from, nf) < 0) break;
+        k--;
+    }
+    if (!nf) k = s_lf;
+    bool on = nf == 0;
+    static char line[LOG_LINE];
+    static uint8_t buf[512];
+    for (; k <= s_ll; k++) {
+        logName(k, nm);
+        File f = LittleFS.open(nm, "r");
+        if (!f) continue;
+        size_t len = 0, r;
+        while ((r = f.read(buf, sizeof(buf))) > 0) {
+            for (size_t i = 0; i < r; i++) {
+                if (buf[i] != '\n') { if (len < sizeof(line) - 2) line[len++] = (char)buf[i]; continue; }
+                line[len++] = '\n';
+                line[len] = 0;
+                if (dated(line)) on = (!nf || strncmp(line, from, nf) >= 0) && (!nu || strncmp(line, until, nu) <= 0);
+                if (on) fn(line, len, ctx);
+                len = 0;
+            }
+        }
+        f.close();
+    }
 }
 
 }  // namespace Store

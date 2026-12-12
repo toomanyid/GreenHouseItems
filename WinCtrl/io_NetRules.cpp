@@ -29,7 +29,7 @@ TgAct decide(const TgMsg& m, int64_t owner, uint32_t maxSize) {
     while (line[k] && line[k] != ' ' && k < sizeof(w) - 1) { w[k] = line[k]; k++; }
     bool args = line[k] != 0;
     if (strcmp(w, "status") == 0) return TgAct::STATUS;
-    if (strcmp(w, "time") == 0 || strcmp(w, "raw") == 0 || strcmp(w, "err") == 0) return TgAct::COMMAND;
+    if (strcmp(w, "time") == 0 || strcmp(w, "raw") == 0 || strcmp(w, "log") == 0 || strcmp(w, "err") == 0) return TgAct::COMMAND;
     if (strcmp(w, "wifi") == 0 || strcmp(w, "tg") == 0) return args ? TgAct::SERIAL_ONLY : TgAct::COMMAND;
     if (strcmp(w, "wps") == 0) return TgAct::SERIAL_ONLY;
     if (w[0] == 'd' && (w[1] == 0 || ((w[1] == '?' || (w[1] >= '1' && w[1] <= '3')) && w[2] == 0))) return TgAct::SERIAL_ONLY;

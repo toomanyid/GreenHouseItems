@@ -52,12 +52,20 @@ public:
     // 경고일 뿐 운전은 막지 않는다 (스펙 6절, 2026-11-28)
     bool relayFault() const { return _s.relayUse && _relay.warned(); }
     const Window& window(uint8_t i) const { return _w[i]; }
-    // 온도제어의 10초 기록 (새 것이 있으면 true, 한 번만). 화면 태스크가 플래시에 남긴다
+    // 온도제어의 10초 단계 (새 것이 있으면 true, 한 번만). 화면 태스크가 30초로 모아 플래시에 남긴다
     bool takeTempRec(TempRec& r);
+    // 동작 이벤트 (2026-12-12). 제어 태스크가 화면 태스크로 넘긴다
+    ActRing& acts() { return _acts; }
 
 private:
     void bootStep(const ControlInputs& in);
     void pushEvent(uint8_t window, Cause c);
+    void note(Act act, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0, int32_t v0 = 0, int32_t v1 = 0, int32_t v2 = 0) {
+        _acts.add(act, ACT_NO_WIN, a, b, c, v0, v1, v2);
+    }
+    bool submit(const Job& j);           // 창에 넣고, 받지 않으면 남긴다
+    void noteVar();                      // 변온관리 단계와 환기가 바뀌었으면 남긴다
+    void noteDecide(const Job* jobs, uint8_t n);
 
     Model       _model = Model::W50;
     Settings    _s = {};
@@ -93,6 +101,15 @@ private:
     int32_t     _lastEstopMv = 0;
     bool        _lastRelayOn = false;
     bool        _unacked = false;
+
+    // 동작 로그: 지난 값과 비교해 바뀐 때만 남긴다
+    ActRing     _acts;
+    bool        _logEstop = false;
+    uint8_t     _logMc = 0;              // 0 뗌, 1 붙임, 2 전압 확인
+    uint8_t     _logFlags = 0;
+    VtStage     _logStage = VtStage::NONE;
+    uint8_t     _logAm = VENT_WAIT, _logPm = VENT_WAIT;
+    bool        _logHold = false;
 
     uint32_t    _eventCount = 0;
     ErrorEvent  _events[EVENT_RING_SIZE] = {};

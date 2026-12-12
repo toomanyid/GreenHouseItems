@@ -61,17 +61,19 @@ public:
     Out tick(uint32_t now, uint32_t clockS, bool tempValid, int16_t temp, bool menu,
              const VarTempSettings& s, const WinView v[2]);
     bool venting() const { return _phase != IDLE; }
+    VentWhy ventWhy(bool pm) const { return pm ? _whyPm : _whyAm; }   // 로그용: 마지막으로 바뀐 이유
 
 private:
     enum Phase : uint8_t { IDLE, OPENING, HOLD };
     void startVent(bool pm, uint32_t now, bool tempValid, int16_t temp, const VarTempSettings& s,
                    const WinView v[2], Out& o);
-    void endVent(const WinView v[2], Out& o);
+    void endVent(VentWhy why, const WinView v[2], Out& o);
 
     uint32_t _day = 0xFFFFFFFF;
     VtDay    _t = {};
     VarTempSettings _shiftFor = {};
     uint8_t  _am = VENT_WAIT, _pm = VENT_WAIT;
+    VentWhy  _whyAm = VentWhy::PASSED, _whyPm = VentWhy::PASSED;
     Phase    _phase = IDLE;
     bool     _ventPm = false;
     int16_t  _t0 = 0;              // 열 때 온도

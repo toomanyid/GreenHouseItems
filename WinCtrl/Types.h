@@ -214,6 +214,8 @@ const uint8_t  TEMP_MODE_AUTO = 0, TEMP_MODE_MANUAL = 1, TEMP_MODE_VAR = 2;
 const int16_t  TARGET_NONE = -32768;
 const uint16_t VENT_LEFT_NONE = 0xFFFF;
 const uint8_t  VENT_WAIT = 0, VENT_RUN = 1, VENT_DONE = 2, VENT_SKIP = 3;
+// 환기를 건너뛰었거나 닫은 이유 (동작 로그, 2026-12-12)
+enum class VentWhy : uint8_t { NONE, COLD, OPEN_ALREADY, PASSED, DROPPED, HELD };
 // 변온관리 단계. 화면에는 세 글자 [MOR] [AMV] [DAY] [PMV] [EVE] [NGT]
 enum class VtStage : uint8_t { NONE, MOR, AMV, DAY, PMV, EVE, NGT };
 

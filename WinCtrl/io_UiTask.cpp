@@ -20,6 +20,9 @@
 #include "Clock.h"
 #include "io_Out.h"
 #include "app_VarTemp.h"
+#include "io_Log.h"
+#include "io_ActText.h"
+#include <esp_system.h>
 
 namespace {
 
@@ -211,7 +214,15 @@ private:
     uint32_t _secMs = 0;
     uint32_t _statusTextMs = 0;
     uint32_t _recDropSeen = 0;
-    // 온도제어의 10초 기록을 제어 태스크에서 받아 플래시에 남긴다 (2026-12-04)
+    // 동작 로그 (2026-12-12): 제어 쪽 이벤트를 글로 바꾸고, 모인 줄을 2초 안에 플래시에 쓴다
+    void logTick(uint32_t now);
+    void logFlush();
+    void logBoot();
+    uint32_t _logMs = 0;
+    uint32_t _actDropSeen = 0;
+    TempRecPack _recPack;           // 10초 단계를 30초 기록으로
+    bool     _menuTimeout = false;
+    // 온도제어의 10초 단계를 제어 태스크에서 받아 30초로 모아 플래시에 남긴다 (2026-12-12, 전에는 10초 그대로)
     void drainRecs();
     void logDecision(const TempRec& r) const;
     Status   _dbgPrev = {};
@@ -385,10 +396,13 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     _enc.begin(PIN_ENC_A, PIN_ENC_B, PIN_ENC_SW);
     _lcd.begin(PIN_LCD_SDA, PIN_LCD_SCL);
     logLcd("begin");
-    // RTC (LCD와 같은 I2C), 온도제어 10초 기록(플래시 3일)
+    // RTC (LCD와 같은 I2C), 온도제어 30초 기록(플래시 3일), 동작 로그
+    ActLog::begin();
     _rtc.begin();
     syncClock(millis());
     Store::rawBegin();
+    Store::logBegin();
+    logBoot();
     {
         char token[64];
         int64_t owner;
@@ -429,6 +443,108 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     ControlTask::getStatus(_st);
     _seenEvents = _st.eventCount;
     xTaskCreatePinnedToCore(uiLoop, "ui", 8192, nullptr, 2, nullptr, 0);
+}
+
+static void fmtFixed(char* out, size_t n, int32_t v, int32_t div, bool none);
+
+static const char* resetText() {
+    switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "전원 켜짐 (또는 리셋 버튼, USB 시리얼 연결)";
+    case ESP_RST_EXT:      return "리셋 핀";
+    case ESP_RST_SW:       return "펌웨어가 스스로 다시 켬";
+    case ESP_RST_PANIC:    return "프로그램 오류로 죽음";
+    case ESP_RST_INT_WDT:  return "워치독 (인터럽트 멈춤)";
+    case ESP_RST_TASK_WDT: return "워치독 (태스크 멈춤)";
+    case ESP_RST_WDT:      return "워치독";
+    case ESP_RST_BROWNOUT: return "전압이 떨어짐 (브라운아웃)";
+    default:               return "모름";
+    }
+}
+
+// 켤 때: 왜 켜졌는지, 앞서 언제까지 돌고 있었는지, 지금 설정 (원인을 나중에 찾을 수 있게)
+void Ui::logBoot() {
+    const char* build = "";
+#if defined(WINCTRL_BENCH)
+    build = " BENCH";
+#elif defined(WINCTRL_UISIM)
+    build = " UISIM";
+#endif
+    ActLog::add(ActLog::SYS, "==== 켜짐 #%u: %s %02u.%02u%s (%s %s), 모델 %s", (unsigned)_boot, PRODUCT_NAME,
+                FW_VERSION_MAJOR, FW_VERSION_MINOR, build, __DATE__, __TIME__, _model == Model::W50 ? "50W" : "300W");
+    ActLog::add(ActLog::SYS, "켜진 이유: %s", resetText());
+    uint32_t last = 0;
+    Store::rawEach(1, [](const TempRec& r, void* p) { *(uint32_t*)p = r.time; }, &last);
+    if (last && !(last & TEMP_REC_UPTIME)) {
+        DateTime t = Clock::fromSeconds(last);
+        ActLog::add(ActLog::SYS, "마지막 온도 기록: %04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    }
+    if (!_clockOk) ActLog::add(ActLog::SYS, "시계 없음 (RTC %s)", _rtc.present() ? "시각 잃음" : "응답 없음");
+    if (!_lcd.ok()) ActLog::add(ActLog::SYS, "화면 응답 없음");
+    for (uint8_t i = 0; i < 2; i++) {
+        const WindowSettings& w = _s.win[i];
+        char up[12], dn[12], hm[12], dr[12], lim[12], iu[12], id[12];
+        fmtFixed(up, sizeof(up), w.upTime, 100, w.upTime < 0);
+        fmtFixed(dn, sizeof(dn), w.downTime, 100, w.downTime < 0);
+        fmtFixed(hm, sizeof(hm), w.homeTime, 100, w.homeTime < 0);
+        fmtFixed(dr, sizeof(dr), w.driftDn, 100, false);
+        fmtFixed(lim, sizeof(lim), w.limitPct, 10, false);
+        fmtFixed(iu, sizeof(iu), w.iMaxUp / 100, 10, w.iMaxUp < 0);
+        fmtFixed(id, sizeof(id), w.iMaxDn / 100, 10, w.iMaxDn < 0);
+        ActLog::add(i ? ActLog::WIN2 : ActLog::WIN1, "설정: 상승 %s 하강 %s 원점 %s 흘러내림 %s초, 리밋 %s%%, I MAX %s/%sA, 원점 센서 %s, LINK %s",
+                    up, dn, hm, dr, lim, iu, id, w.homeSensAuto ? "자동" : "끔", w.link ? "켬" : "끔");
+    }
+    char st[12];
+    fmtFixed(st, sizeof(st), _s.temp.setT, 10, false);
+    ActLog::add(ActLog::SYS, "설정: MC %s, 온도 센서 %s, 설정 온도 %s도, 확인 안 한 에러 %s", _s.relayUse ? "있음" : "없음",
+                _s.temp.sensorAuto ? "자동" : "끔", st, _log.hasUnacked() ? "있음" : "없음");
+}
+
+void Ui::logFlush() {
+    static char buf[2048];
+    bool any = false;
+    size_t n = 0, k;
+    char line[ActLog::OUT_MAX];
+    for (;;) {
+        k = ActLog::pop(line, sizeof(line));
+        if (k && Dbg::on(Dbg::ACTION)) Serial.printf("[log] %s", line);
+        if (n && (!k || n + k > sizeof(buf))) {
+            any = true;
+            if (!Store::logAppend(buf, n)) Serial.println("[log] flash write FAILED");
+            n = 0;
+        }
+        if (!k) break;
+        memcpy(buf + n, line, k);
+        n += k;
+    }
+    // 모아 둔 온도 기록도 같이 쓴다: 동작이 있던 때는 꺼진 시각을 더 가깝게 알 수 있다 (2026-12-12)
+    if (any && !Store::rawFlush()) Serial.println("[raw] flash write FAILED");
+}
+
+void Ui::logTick(uint32_t now) {
+    ActEvent e;
+    char t[ActLog::LINE_MAX_ + 8];
+    while (ControlTask::popAct(e)) {
+        ActText::format(e, t, sizeof(t));
+        if (e.win < 2) {
+            // 센서 선이 떨리면 쏟아지므로 창의 다른 줄과 갈래를 나눈다
+            if (e.act == Act::SENSOR) ActLog::addAt(e.ms, ActLog::INPUT_, "W%u %s", (unsigned)(e.win + 1), t);
+            else ActLog::addAt(e.ms, e.win ? ActLog::WIN2 : ActLog::WIN1, "%s", t);
+            continue;
+        }
+        ActLog::Cat c = ActLog::TEMP;
+        if (e.act == Act::ESTOP || e.act == Act::MC || e.act == Act::TEMP_SENS) c = ActLog::INPUT_;
+        else if (e.act == Act::BOOT || e.act == Act::LATE || e.act == Act::QUEUE_FULL) c = ActLog::SYS;
+        ActLog::addAt(e.ms, c, "%s", t);
+        if (ActLog::count() >= ActLog::RING * 2 / 3) logFlush();
+    }
+    uint32_t d = ControlTask::actDropped();
+    if (d != _actDropSeen) {
+        ActLog::add(ActLog::SYS, "동작 이벤트 %lu개를 놓침 (화면 태스크가 밀림)", (unsigned long)(d - _actDropSeen));
+        _actDropSeen = d;
+    }
+    uint8_t n = ActLog::count();
+    if (n == 0) { _logMs = now; return; }
+    if (now - _logMs >= 2000 || n >= ActLog::RING / 2) { _logMs = now; logFlush(); }
 }
 
 bool Ui::anyMoving() const {
@@ -578,7 +694,7 @@ void Ui::debugLog(uint32_t now) {
             }
             if (c.relayOn != p.relayOn)
                 Serial.printf("[mc] %s  %ldmV\n", c.relayOn ? "ON" : "OFF", (long)c.relayMv);
-            // 온도 판단은 10초 기록을 받을 때 남긴다 (logDecision)
+            // 온도 판단은 10초 단계를 받을 때 남긴다 (logDecision)
             if (c.temp.found && c.temp.valid != p.temp.valid)
                 Serial.printf("[temp] sensor %s\n", c.temp.valid ? "OK" : "LOST");
         }
@@ -622,8 +738,12 @@ void Ui::syncClock(uint32_t now) {
     bool was = _clockOk;
     if (_rtc.read(t)) {
         _clockOk = true;
-        _clockBase = Clock::toSeconds(t);
+        uint32_t rtc = Clock::toSeconds(t);
+        int32_t off = was ? (int32_t)(rtc - (_clockBase + (now - _clockMs) / 1000)) : 0;
+        _clockBase = rtc;
         _clockMs = now;
+        ActLog::setClock(_clockBase, _clockMs);
+        if (off > 5 || off < -5) ActLog::add(ActLog::SYS, "RTC와 %ld초 달라 다시 맞춤", (long)off);
         if (!was) Serial.printf("[clock] RTC %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
         return;
     }
@@ -693,6 +813,7 @@ void Ui::saveClockField(uint32_t now) {
         _clockOk = false;                     // 새로 읽어 맞춘다
         syncClock(now);
         _snd.play(Snd::COMMIT);
+        ActLog::add(ActLog::USER, "시계 맞춤 (메뉴)");
         Serial.printf("[clock] set %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
         _lv = Level::LIST;
     } else {
@@ -709,14 +830,11 @@ static void fmtFixed(char* out, size_t n, int32_t v, int32_t div, bool none) {
     snprintf(out, n, "%s%ld.%0*ld", v < 0 ? "-" : "", (long)(a / div), digits, (long)(a % div));
 }
 
-// 제어 태스크가 모아 둔 온도제어 10초 기록을 플래시 쪽으로 (10분마다 모아 쓴다)
+// 제어 태스크가 모아 둔 온도제어 10초 단계를 30초로 모아 플래시에
 void Ui::drainRecs() {
-    TempRec r;
+    TempRec r, m;
     while (ControlTask::popTempRec(r)) {
-        uint32_t before = Store::rawCount();
-        Store::rawAppend(r);
-        if (Dbg::on(Dbg::ACTION) && Store::rawCount() <= before)
-            Serial.println("[raw] flash write FAILED: 10 min of records dropped");
+        if (_recPack.add(r, m)) Store::rawAppend(m);
         if ((r.flags & 64) && Dbg::on(Dbg::ACTION)) logDecision(r);
     }
     uint32_t d = ControlTask::tempRecDropped();
@@ -746,7 +864,7 @@ void Ui::logDecision(const TempRec& r) const {
                   (r.flags & 16) ? " EMERGENCY" : "", jobs[0] ? jobs : " none");
 }
 
-// 1초마다: 제어 태스크에 시각, 온도제어 10초 기록(플래시, 10분마다 모아서), 텔레그램 /status 글
+// 1초마다: 제어 태스크에 시각, 온도제어 30초 기록(플래시), 텔레그램 /status 글
 void Ui::statsTick(uint32_t now) {
     if (_secMs == 0) { _secMs = now; return; }
     if (now - _secMs < 1000) return;
@@ -784,7 +902,7 @@ void Ui::statsTick(uint32_t now) {
         else if (_st.temp.mode == TEMP_MODE_VAR) strcpy(mode, "변온관리 (시계 없음: 설정 온도로)");
         else strcpy(mode, "자동");
         int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
-                 "온도제어 개도 명령 %s%%%s\n기록 %lu건 (10초)",
+                 "온도제어 개도 명령 %s%%%s\n기록 %lu건 (30초)",
                  PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, mode,
                  _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused && _st.temp.vtStage == (uint8_t)VtStage::NONE ? " (메뉴)" : "",
                  tt, st, p1, p2, uc,
@@ -822,10 +940,18 @@ struct SerialOut : Out {
 
 bool Ui::serialCommand(const char* line) {
     SerialOut o;
-    return command(line, o);
+    bool ok = command(line, o);
+    if (ok) {
+        // 첫 낱말만 남긴다 (와이파이 비밀번호와 봇 토큰이 뒤에 올 수 있다)
+        char w[8] = {};
+        while (*line == ' ') line++;
+        for (uint8_t k = 0; line[k] && line[k] != ' ' && k < sizeof(w) - 1; k++) w[k] = line[k];
+        ActLog::add(ActLog::USER, "시리얼 명령: %s", w);
+    }
+    return ok;
 }
 
-// 명령: time, raw, err, wifi, wps, tg. 맡았으면 true. 텔레그램에서 막을 것은 NetRules가 먼저 거른다
+// 명령: time, log, raw, err, wifi, wps, tg. 맡았으면 true. 텔레그램에서 막을 것은 NetRules가 먼저 거른다
 bool Ui::command(const char* line, Out& o) {
     while (*line == ' ') line++;
     char w[8] = {};
@@ -841,6 +967,8 @@ bool Ui::command(const char* line, Out& o) {
             if (!Clock::parse(arg, t)) { o.println("[clock] format: time YYYY-MM-DD HH:MM[:SS]"); return true; }
             if (!_rtc.present()) _rtc.begin();
             if (!_rtc.write(t)) { o.println("[clock] set FAILED: no RTC"); return true; }
+            ActLog::add(ActLog::USER, "시계 맞춤 (명령)");
+            logFlush();                           // 전 시각으로 적을 줄을 먼저 쓴다
             _clockOk = false;
             syncClock(now);
         }
@@ -924,14 +1052,37 @@ bool Ui::command(const char* line, Out& o) {
         if (_log.count() == 0) o.println("[err] no errors");
         return true;
     }
+    if (strcmp(w, "log") == 0) {
+        // 동작 로그 (2026-12-12). log [시간, 기본 24] | log 2026-12-12 [13[:30]] | log 12-12 [13[:30]]
+        char from[24] = "", until[24] = "";
+        DateTime t;
+        bool have = clockNow(now, t);
+        const char* dash = strchr(arg, '-');
+        if (dash) {
+            if (dash - arg == 2) snprintf(from, sizeof(from), "%04u-%.16s", (unsigned)(have ? t.year : 2026), arg);
+            else snprintf(from, sizeof(from), "%.19s", arg);
+            strcpy(until, from);                  // 그 날(시, 분)만
+        } else if (have) {
+            uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 24;
+            if (hours > 24 * 365) hours = 24 * 365;
+            DateTime f = Clock::fromSeconds(Clock::toSeconds(t) - hours * 3600);
+            snprintf(from, sizeof(from), "%04u-%02u-%02u %02u:%02u", (unsigned)f.year, (unsigned)f.month, (unsigned)f.day, (unsigned)f.hour, (unsigned)f.minute);
+        }                                         // 시계가 없으면 모두
+        logFlush();
+        o.printf("[log] %s%s (stored %lu bytes)\n", from[0] ? from : "all", until[0] ? " only" : (from[0] ? " ~ now" : ""),
+                 (unsigned long)Store::logBytes());
+        Store::logEach(from, until, [](const char* l, size_t n, void* c) { ((Out*)c)->write(l, n); }, &o);
+        o.println("[log] end");
+        return true;
+    }
     if (strcmp(w, "raw") == 0) {
-        // 온도제어 10초 기록 (2026-12-04). 칸은 README "온도제어 10초 기록". 1시간 약 5초, 24시간 약 2분 걸린다
+        // 온도제어 30초 기록 (2026-12-12). 칸은 README "온도제어 30초 기록". 24시간 약 40초 걸린다
         uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 1;
-        if (hours > 72) hours = 72;
-        uint32_t n = hours * 360;
+        if (hours > Store::RAW_CAP / Store::RAW_PER_HOUR) hours = Store::RAW_CAP / Store::RAW_PER_HOUR;
+        uint32_t n = hours * Store::RAW_PER_HOUR;
         uint32_t cnt = Store::rawCount();
         if (n > cnt) n = cnt;
-        o.printf("[raw] %lu of %lu records (10 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
+        o.printf("[raw] %lu of %lu records (30 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
                       (unsigned)TEMP_REC_VERSION);
         o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,alpha,b,sigmaB,beta,d,innov,Q,uCmd%,flags,mode");
         DumpCtx ctx = { this, &o };
@@ -978,18 +1129,23 @@ void Ui::notifyError(uint8_t window, Cause c, uint32_t time) {
 }
 
 // 텔레그램이 맡긴 명령 (2026-12-05). 답을 메모리(큰 것은 PSRAM)에 모아 네트워크 태스크에 넘긴다.
-// raw는 72시간이면 몇 MB라 줄 수로 크기를 잡는다. 넘치면 자르고 알린다
+// raw는 3일이면 약 2MB라 줄 수로 크기를 잡는다. 넘치면 자르고 알린다
 void Ui::remoteCommand() {
     char line[64];
     if (!Net::takeCommand(line, sizeof(line))) return;
     Serial.printf("[net] telegram command: %s\n", line);
+    ActLog::add(ActLog::USER, "텔레그램 명령: %s", line);
     size_t cap = 8192;
-    if (strncmp(line, "raw", 3) == 0) {
-        uint32_t hours = line[3] ? (uint32_t)strtoul(line + 3, nullptr, 10) : 1;
-        if (hours > 72) hours = 72;
-        uint32_t n = hours * 360, cnt = Store::rawCount();
-        if (n > cnt) n = cnt;
-        cap = (size_t)n * 240 + 1024;                    // 한 줄 200자 안팎
+    bool isLog = strncmp(line, "log", 3) == 0;
+    if (isLog || strncmp(line, "raw", 3) == 0) {
+        if (isLog) {
+            cap = Store::logBytes() + 8192;              // PSRAM이 8MB라 전체 크기로 잡는다
+        } else {
+            uint32_t hours = line[3] ? (uint32_t)strtoul(line + 3, nullptr, 10) : 1;
+            uint32_t cnt = Store::rawCount();
+            uint32_t n = hours < cnt / Store::RAW_PER_HOUR ? hours * Store::RAW_PER_HOUR : cnt;
+            cap = (size_t)n * 240 + 1024;                // 한 줄 200자 안팎
+        }
         size_t room = ESP.getFreePsram();
         room = room > 512 * 1024 ? room - 512 * 1024 : 0;
         if (cap > room && room > 8192) cap = room;
@@ -1014,10 +1170,15 @@ void Ui::tick() {
     remoteCommand();
     debugLog(now);
     statsTick(now);
-    // 텔레그램 업데이트를 마쳤으면 모아 둔 10초 기록을 플래시에 쓰고 다시 켠다
+    logTick(now);
+    // 텔레그램 업데이트를 마쳤으면 모아 둔 기록을 플래시에 쓰고 다시 켠다
     if (Net::restartRequested()) {
         drainRecs();
+        TempRec m;
+        if (_recPack.flush(m)) Store::rawAppend(m);
         Store::rawFlush();
+        ActLog::add(ActLog::SYS, "업데이트(또는 되돌리기) 때문에 다시 켬");
+        logFlush();
         Serial.println("[net] restarting after update");
         delay(300);
         ESP.restart();
@@ -1084,6 +1245,11 @@ void Ui::tick() {
     }
     _lcd.flush();
     // 통신이 실패한 순간을 남긴다 (모터 기동 잡음 확인용, 2026-11-28)
+    if (_lcdOk != _lcd.ok()) {
+        if (_lcdOk) ActLog::add(ActLog::SYS, "화면 통신 실패 (%lu번째), %lu초마다 다시 시도", (unsigned long)_lcd.fails(),
+                                (unsigned long)(LCD_RETRY_MS / 1000));
+        else ActLog::add(ActLog::SYS, "화면 통신 돌아옴");
+    }
     if (_lcdOk && !_lcd.ok())
         Serial.printf("[lcd] I2C FAILED at %lu.%02lus (fail #%lu), retry in %lus\n",
                       (unsigned long)(now / 1000), (unsigned long)(now % 1000 / 10),
@@ -1109,6 +1275,8 @@ void Ui::consumeEvents(uint32_t now) {
             _logDirty = true;
             notifyError(e.window, e.cause, rtc ? stamp : 0);
         }
+        ActLog::add(e.window == 1 ? ActLog::WIN1 : (e.window == 2 ? ActLog::WIN2 : ActLog::SYS), "%s: %s",
+                    isStopCause(e.cause) ? "고장, 멈춤" : "경고", ActText::cause(e.cause));
         Serial.printf("[%s] %s %s\n", isStopCause(e.cause) ? "fault" : "warn",
                       e.window == 0 ? "ALL" : (e.window == 1 ? "W1" : "W2"), Fmt::faultLong(e.cause));
         // 경고는 동작을 시도할 때마다 알림음을 한 번 낸다. 기록은 미확인이 이미 있으면 늘지 않는다 (2026-11-28)
@@ -1229,9 +1397,11 @@ void Ui::pressStep(int8_t dir, uint32_t now) {
     }
     if (next < 2 && !hasTemp()) {
         _snd.play(Snd::BUMP);
+        ActLog::add(ActLog::USER, "누른 채 돌리기: 온도 센서가 없어 모드를 바꾸지 않음");
         Serial.println("[enc] press+turn: no temp sensor");
         return;
     }
+    ActLog::add(ActLog::USER, "누른 채 돌리기: 모드 %s", NAME[next]);
     selectItem(next == 0 ? Item::VAR : (next == 1 ? Item::TEMP : Item::SYNC), true, now);
     _pressSwitched = true;
     _snd.play(Snd::COMMIT);
@@ -1254,6 +1424,7 @@ void Ui::onLong(uint32_t now) {
     } else {
         // 메뉴에서 길게 누르면 취소하고 나간다. 측정 중이면 멈춘다
         _snd.play(Snd::LONG_PRESS);
+        ActLog::add(ActLog::USER, "길게 누름: 메뉴에서 나감%s", _lv == Level::CAL_RUN ? ", 측정 중단" : "");
         if (_lv == Level::CAL_RUN) {
             Alert a = { AlertType::STOP_ALL, 0xFF, Cause::NONE };
             ControlTask::sendAlert(a);
@@ -1303,10 +1474,12 @@ void Ui::onSteps(const EncStep* st, uint8_t n, uint32_t now) {
         _jobPending = false;
         // 자동이었으면 자동 그대로 둔다. 다음 판단 주기에 온도에 따라 다시 움직일 수 있다 (2026-11-26 변경)
         _snd.play(Snd::CANCEL);
+        ActLog::add(ActLog::USER, "지그재그: 두 창 정지");
         if (Dbg::on(Dbg::ACTION)) Serial.println("[enc] zigzag: STOP ALL");
     } else if (zig && _screen == Screen::MAIN && (_editTemp || _editPos)) {
         cancelEdit();
         _snd.play(Snd::CANCEL);
+        ActLog::add(ActLog::USER, "지그재그: 입력 취소");
         if (Dbg::on(Dbg::ACTION)) Serial.println("[enc] zigzag: input cancelled");
     } else if (zig) {
         if (Dbg::on(Dbg::ACTION)) Serial.println("[enc] zigzag (nothing to cancel)");
@@ -1320,6 +1493,7 @@ void Ui::ackOne() {
     ErrorEntry e;
     if (_log.ackOldest(e)) {
         _logDirty = true;
+        ActLog::add(ActLog::USER, "에러 확인: %s %s", e.window == 0 ? "공통" : (e.window == 1 ? "W1" : "W2"), ActText::cause(e.cause));
         if (e.window >= 1 && e.window <= 2) {
             uint8_t w = (uint8_t)(e.window - 1);
             if (isStopCause(e.cause)) {
@@ -1335,6 +1509,7 @@ void Ui::ackOne() {
     // 기록 없이 고장으로 선 창 (기록이 밀려난 경우)
     for (uint8_t w = 0; w < 2; w++) {
         if (_st.win[w].state == WinState::FAULT) {
+            ActLog::add(ActLog::USER, "고장 확인: W%u %s", (unsigned)(w + 1), ActText::cause(_st.win[w].fault));
             Alert a = { AlertType::CLEAR_FAULT, w, _st.win[w].fault };
             ControlTask::sendAlert(a);
         }
@@ -1348,6 +1523,7 @@ void Ui::sendMode() {
                 0xFF, Cause::NONE };
     if (ControlTask::sendAlert(a)) {
         _modeSent = m;
+        ActLog::add(ActLog::SYS, "모드: %s", m == TEMP_MODE_AUTO ? "자동" : (m == TEMP_MODE_VAR ? "변온관리" : "수동"));
         Serial.printf("[mode] %s\n", m == TEMP_MODE_AUTO ? "AUTO" : (m == TEMP_MODE_VAR ? "VAR TEMP" : "MANUAL"));
     }                                                       // 못 보냈으면 다음 주기에 다시
 }
@@ -1421,6 +1597,7 @@ void Ui::mainShort(uint32_t now) {
     case Item::W1:   next = Item::W2; break;
     default:         next = Item::SYNC; break;
     }
+    ActLog::add(ActLog::USER, "수동 항목: %s", next == Item::SYNC ? "1+2" : (next == Item::W1 ? "W1" : "W2"));
     selectItem(next, true, now);
 }
 
@@ -1527,6 +1704,9 @@ void Ui::commitTemp() {
     _editTemp = false;
     int16_t* p = tempFieldPtr(_s, _editField);
     if (_editSetT != *p) {
+        static const char* const K[] = { "-", "설정 온도", "아침 온도(AM EARLY)", "낮 온도(DAY TEMP)", "저녁 온도(EVE TEMP)" };
+        char a[12], b[12];
+        ActLog::add(ActLog::USER, "온도 화면: %s %s -> %s도", K[_editField], tenths(a, *p), tenths(b, _editSetT));
         *p = _editSetT;
         Store::saveSettings(_s);
         pushSettings(0, 0);
@@ -1544,6 +1724,9 @@ void Ui::commitPos(uint32_t now) {
     for (uint8_t w = 0; w < 2; w++) {
         if (!((_editMask >> w) & 1) || _edit[w] == _editBase[w]) continue;
         mask |= (uint8_t)(1 << w);
+        char a[12], b[12];
+        ActLog::add(ActLog::USER, "위치 입력%s: W%u %s -> %s%%%s", _item == Item::SYNC ? "(1+2)" : "", (unsigned)(w + 1), tenths(a, _editBase[w]),
+                    tenths(b, _edit[w]), _edit[w] == PCT_CLOSE ? " (닫기)" : "");
         t[w] = _edit[w] == PCT_CLOSE ? -1 : SettingsRules::posFromPct(_edit[w], _st.win[w].home, _st.win[w].maxPos);
     }
     _editPos = false;
@@ -1724,6 +1907,7 @@ void Ui::buildNotices() {
 
 void Ui::nextNotice() {
     if (++_noticeIdx < _noticeN) return;
+    ActLog::add(ActLog::USER, "켤 때 경고 확인함");
     _screen = Screen::MAIN;
     if (_noticeBasic && !_s.basicAcked) {
         _s.basicAcked = true;
@@ -1748,6 +1932,7 @@ void Ui::drawNotice() {
 //  설정 메뉴
 // ============================================================
 void Ui::enterMenu(uint32_t now) {
+    ActLog::add(ActLog::USER, "설정 메뉴 들어감 (온도제어 멈춤)");
     cancelEdit();
     _screen = Screen::MENU;
     _lv = Level::TOP;
@@ -1769,6 +1954,8 @@ void Ui::enterVarMenu(uint32_t now) {
 }
 
 void Ui::exitMenu() {
+    ActLog::add(ActLog::USER, "설정 메뉴 나감%s", _menuTimeout ? " (조작 없이 2분)" : "");
+    _menuTimeout = false;
     _screen = Screen::MAIN;
     _lv = Level::TOP;
     _menuDirect = false;
@@ -1783,6 +1970,7 @@ void Ui::message(const char* l0, const char* l1, uint32_t now, bool waitPress, L
     _msgUntil = now + MSG_MS;
     _msgNext = next;
     _lv = Level::MSG;
+    if (strcmp(l0, "SAVED") != 0) ActLog::add(ActLog::USER, "메뉴 알림: %s %s", l0, l1);
 }
 
 void Ui::header(char* out, const char* left, uint16_t idx, uint16_t total) const {
@@ -2088,13 +2276,17 @@ void Ui::saveField(uint32_t now) {
         }
     }
     if (_list == ListKind::HW) tmp.basicAcked = true;   // 구성을 직접 정했으면 처음 경고는 필요 없다
+    int32_t oldVal = getField(_s, _idx);
+    char oldText[17] = {};
+    fmtField(oldText, _idx, oldVal);
     _s = tmp;
-    if (!Store::saveSettings(_s)) _snd.play(Snd::ERROR_BEEP);
-    else _snd.play(Snd::COMMIT);
+    bool saved = Store::saveSettings(_s);
+    _snd.play(saved ? Snd::COMMIT : Snd::ERROR_BEEP);
     {
-        char v[16];
+        char v[17] = {};
         fmtField(v, _idx, _val);
         const char* pre = _list == ListKind::WIN ? (_listWin == 0 ? "W1 " : "W2 ") : "";
+        ActLog::add(ActLog::USER, "설정 저장%s: %s%s %s -> %s", saved ? "" : " 실패", pre, field(_idx).name, oldText, v);
         Serial.printf("[set] saved %s%s = %s\n", pre, field(_idx).name, v);
     }
     pushSettings(times, 0);
@@ -2124,6 +2316,7 @@ void Ui::saveCalibration(uint32_t now) {
     Store::saveSettings(_s);
     pushSettings((uint8_t)(1 << w), (uint8_t)(1 << w));
     _snd.play(Snd::COMMIT);
+    ActLog::add(ActLog::USER, "측정 결과 저장: W%u", (unsigned)(w + 1));
     Serial.printf("[set] saved W%u calibration: up %ld cs, down %ld cs, Imax up %ld dn %ld mA, drift dn %ld cs\n",
                   (unsigned)(w + 1), (long)ws.upTime, (long)ws.downTime, (long)ws.iMaxUp, (long)ws.iMaxDn,
                   (long)ws.driftDn);
@@ -2180,6 +2373,7 @@ void Ui::menuShort(uint32_t now) {
         j.type = JobType::CALIBRATE;
         j.source = JobSource::ENCODER;
         j.window = _calWin;
+        ActLog::add(ActLog::USER, "측정 시작: W%u", (unsigned)(_calWin + 1));
         if (!ControlTask::sendJob(j)) { _snd.play(Snd::ERROR_BEEP); break; }
         _calSeen = false;
         _calStartMs = now;
@@ -2188,6 +2382,7 @@ void Ui::menuShort(uint32_t now) {
     }
     case Level::CAL_RUN: {
         Alert a = { AlertType::STOP_ALL, 0xFF, Cause::NONE };     // 짧게 누르면 측정 중단
+        ActLog::add(ActLog::USER, "측정 중단: W%u", (unsigned)(_calWin + 1));
         ControlTask::sendAlert(a);
         break;
     }
@@ -2206,7 +2401,7 @@ void Ui::menuShort(uint32_t now) {
         break;
     case Level::WIFI:
         // 3쪽(WPS)에서 누르면 WPS 시작, 다른 쪽은 돌아간다 (2026-12-03)
-        if (_page == 2) { Net::startWps(); _snd.play(Snd::COMMIT); }
+        if (_page == 2) { ActLog::add(ActLog::USER, "WPS 시작 (메뉴)"); Net::startWps(); _snd.play(Snd::COMMIT); }
         else _lv = Level::TOP;
         break;
     case Level::MSG:
@@ -2308,7 +2503,7 @@ void Ui::menuTick(uint32_t now) {
     }
 
     // 2분 동안 조작이 없으면 저장하지 않고 나간다
-    if (now - _lastInputMs >= MENU_TIMEOUT_MS && !anyMoving()) exitMenu();
+    if (now - _lastInputMs >= MENU_TIMEOUT_MS && !anyMoving()) { _menuTimeout = true; exitMenu(); }
 }
 
 void Ui::drawMenu() {

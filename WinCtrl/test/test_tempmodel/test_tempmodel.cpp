@@ -52,7 +52,7 @@ static void test_sun_shift() {
         reg.takeRec(r);
         CHECK(((r.flags & 8) != 0) == (shift == 1));          // 보정 30분이면 아직 밤
     }
-    CHECK(TEMP_REC_VERSION == 2);
+    CHECK(TEMP_STEP_VERSION == 2 && TEMP_REC_VERSION == 3);
 }
 
 // 참값이 일정한 하우스에서 창을 여닫으면 b를 찾아간다
@@ -228,9 +228,33 @@ static void test_replay_same() {
     CHECK(same);
 }
 
+// 10초 단계 3개를 30초 기록으로: 평균, 합, 그 30초에 있었던 판단과 이동 (2026-12-12)
+static void test_packed_record() {
+    TempRecPack m;
+    TempRec r = {}, o = {};
+    CHECK(!m.flush(o));
+    for (int k = 0; k < 3; k++) {
+        r.time = 1000 + k * 10; r.ms = k * 10000; r.dtMs = 10010;
+        r.Tm = 20.0f + k; r.uAvg = 0.1f * k; r.innov = (int16_t)(k * 10);
+        r.pos[0] = k * 100;
+        r.flags = (uint8_t)(1 | 32 | (k == 1 ? 64 | 16 : 0));
+        r.win[0] = (uint8_t)(1 | (k == 1 ? 8 : 0));
+        r.win[1] = (uint8_t)(1 | (k == 0 ? 16 : 0));
+        r.mode = (uint8_t)((TEMP_STEP_VERSION << 4) | 4);
+        CHECK(m.add(r, o) == (k == 2));
+    }
+    CHECK(fabsf(o.Tm - 21.0f) < 1e-4f && fabsf(o.uAvg - 0.1f) < 1e-4f && o.innov == 10 && o.dtMs == 30030);
+    CHECK(o.time == 1020 && o.pos[0] == 200 && o.flags == (1 | 32 | 64 | 16) && o.win[0] == (1 | 8) && o.win[1] == (1 | 16));
+    CHECK((o.mode >> 4) == TEMP_REC_VERSION && (o.mode & 15) == 4);
+    CHECK(!m.add(r, o) && m.flush(o) && o.Tm == 22.0f && !(o.flags & 64) && o.win[0] == 1 && !m.flush(o));   // 앞 것이 남지 않음
+    r.dtMs = 65535;
+    CHECK(m.add(r, o) && o.dtMs == 65535);                  // 센서가 끊겼다 돌아온 긴 단계
+}
+
 int main() {
     RUN(test_record_and_climate);
     RUN(test_replay_same);
+    RUN(test_packed_record);
     RUN(test_sun_shift);
     RUN(test_sun);
     RUN(test_estimator_finds_b);

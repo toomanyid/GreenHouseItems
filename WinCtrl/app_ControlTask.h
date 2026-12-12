@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "Types.h"
 #include "app_TempRegulator.h"
+#include "ctl_Act.h"
 
 // ============================================================
 //  3층: 제어 태스크 (코어 1, 10ms 고정 주기).
@@ -26,8 +27,11 @@ namespace ControlTask {
 
     // RTC 시각 (화면 태스크가 1초마다). 0 = 시계 없음. 온도제어(해의 고도)가 쓴다
     void setClock(uint32_t clockS);
-    // 온도제어의 10초 기록을 하나 꺼낸다 (화면 태스크가 플래시에 남긴다). 없으면 false.
+    // 온도제어의 10초 단계를 하나 꺼낸다 (화면 태스크가 30초로 모아 플래시에 남긴다). 없으면 false.
     // 64건(약 10분)까지 모아 둔다. 넘치면 가장 오래된 것을 버리고 dropped를 늘린다
     bool popTempRec(TempRec& r);
     uint32_t tempRecDropped();
+    // 동작 이벤트를 하나 꺼낸다 (화면 태스크가 글로 바꿔 플래시에 남긴다, 2026-12-12). 없으면 false
+    bool popAct(ActEvent& e);
+    uint32_t actDropped();
 }

@@ -15,6 +15,8 @@ $CXX $FLAGS test/test_tempmodel/test_tempmodel.cpp app_TempRegulator.cpp app_Tem
 "$OUT/test_tempmodel"
 $CXX $FLAGS -Itest/test_store -Itest/stubs test/test_store/test_store.cpp Store.cpp Settings.cpp ErrorLog.cpp -o "$OUT/test_store"
 "$OUT/test_store"
+$CXX $FLAGS -Itest/stubs test/test_actlog/test_actlog.cpp io_Log.cpp io_ActText.cpp app_TempConv.cpp app_TempRegulator.cpp app_TempEstimator.cpp app_VarTemp.cpp Sun.cpp Clock.cpp Settings.cpp app_Dispatcher.cpp ctl_Window.cpp ctl_Safety.cpp -o "$OUT/test_actlog"
+"$OUT/test_actlog"
 $CXX $FLAGS test/test_net/test_net.cpp io_Json.cpp io_NetRules.cpp -o "$OUT/test_net"
 "$OUT/test_net"
 $CXX $FLAGS -Itest/stubs test/test_debug/test_debug.cpp io_Debug.cpp -o "$OUT/test_debug"

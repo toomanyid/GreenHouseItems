@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "Types.h"
 #include "ctl_Safety.h"
+#include "ctl_Act.h"
 
 // ============================================================
 //  2층: 창 하나의 상태 흐름, 위치 계산, 구동 중 판정
@@ -30,6 +31,7 @@ struct WindowOutputs {
 class Window {
 public:
     void begin(uint8_t index, Model model, uint32_t now);
+    void setActs(ActRing* r) { _acts = r; }    // 동작 이벤트를 넣을 곳 (없으면 남기지 않는다)
 
     // 설정
     void setSettings(const WindowSettings& s) { useSettings(s); }
@@ -92,7 +94,16 @@ private:
 
     // 구동
     void startDrive(int8_t dir, uint32_t now);
-    void cut(uint32_t now);
+    void cut(uint32_t now, Cut why);
+    void note(Act act, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0, int32_t v0 = 0, int32_t v1 = 0,
+              int32_t v2 = 0, int32_t v3 = 0, int32_t v4 = 0, int32_t v5 = 0) {
+        if (_acts) _acts->add(act, _index, a, b, c, v0, v1, v2, v3, v4, v5);
+    }
+    int32_t pctOf(cs_t pos) const;             // 로그용 백분율
+    int32_t pctNow() const { return _posState == PosState::UNKNOWN ? -1 : (_posState == PosState::CLOSED ? 0 : pctOf(_pos)); }
+    void noteJob(const Job& j, Goal g, cs_t t, bool moving, uint32_t now);
+    void noteJudge(Cause c, int32_t limitMa, uint32_t now);
+    void noteEnd(uint32_t now);
     void accumulate(uint32_t dt);
 
     // 판정
@@ -206,6 +217,14 @@ private:
     cs_t      _calMarkRun = 0;
     cs_t      _calSum = 0;                // DOWN2: 앞 구간들에서 모터를 돌린 시간의 합
     cs_t      _calSeg = 0;                // DOWN2: 한 구간 길이 (하강 시간 ÷ (CAL_PAUSE_COUNT + 1))
+
+    // 동작 로그 (2026-12-12)
+    ActRing*  _acts = nullptr;
+    Cut       _lastCut = Cut::NONE;
+    bool      _jobOpen = false;           // 시도를 남겼고 아직 끝을 남기지 않음
+    bool      _jobCal = false;
+    uint32_t  _jobMs = 0;
+    bool      _runNoted = false;          // 이번 구동의 중간 줄을 남김
 
     // 에러 이벤트
     Cause     _events[4] = {};

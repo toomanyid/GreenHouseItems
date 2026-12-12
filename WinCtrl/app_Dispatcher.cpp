@@ -7,7 +7,14 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
     _s = s;
     _startMs = now;
     _bootDone = false;
+    _acts.setNow(now);
+    _logEstop = false;
+    _logMc = _logFlags = 0;
+    _logStage = VtStage::NONE;
+    _logAm = _logPm = VENT_WAIT;
+    _logHold = false;
     for (uint8_t i = 0; i < 2; i++) {
+        _w[i].setActs(&_acts);
         _w[i].setSettings(s.win[i]);
         _w[i].begin(i, model, now);
     }
@@ -51,6 +58,7 @@ void Dispatcher::bootStep(const ControlInputs& in) {
         _tempFound = _s.temp.sensorAuto && avg >= TEMP_PRESENT_UA;
         _tempValid = _tempFound;
         _bootDone = true;
+        note(Act::BOOT, _tempFound, 0, 0, avg, in.estopMv, in.relayMv);
         // 쓰기로 한 센서가 없음: 경고한다. 나중에 들어오면 step()이 다시 쓴다 (2026-12-12)
         if (_s.temp.sensorAuto && !_tempFound) pushEvent(0, Cause::TEMP_LOST);
         _tempBadSince = in.now;
@@ -58,6 +66,7 @@ void Dispatcher::bootStep(const ControlInputs& in) {
 }
 
 void Dispatcher::alert(const Alert& a, uint32_t now) {
+    _acts.setNow(now);
     switch (a.type) {
     case AlertType::STOP_ALL:
         _w[0].stop(now);
@@ -101,11 +110,17 @@ void Dispatcher::alert(const Alert& a, uint32_t now) {
     if (!_var) { _vt.reset(); _varOn = false; }   // 변온관리에서 나가면 하던 환기는 버린다 (창은 그대로)
 }
 
+bool Dispatcher::submit(const Job& j) {
+    if (_w[j.window].submit(j)) return true;
+    _acts.add(Act::REJECT, j.window, (uint8_t)j.type, (uint8_t)j.source, (uint8_t)_w[j.window].state());
+    return false;
+}
+
 bool Dispatcher::job(const Job& j, uint32_t now) {
-    (void)now;
+    _acts.setNow(now);
     if (!_bootDone || j.window > JOB_BOTH) return false;
     if (j.type == JobType::SETTINGS_CHANGED) return false;
-    if (j.window != JOB_BOTH) return _w[j.window].submit(j);
+    if (j.window != JOB_BOTH) return submit(j);
 
     // 위치 동기: 같은 주기에 두 창 모두에 넣는다. 목표가 -1이면 CLOSE
     bool any = false;
@@ -116,7 +131,7 @@ bool Dispatcher::job(const Job& j, uint32_t now) {
         cs_t t = i == 0 ? j.target : j.target2;
         if (t < 0) { one.type = JobType::CLOSE; one.target = 0; }
         else       { one.type = JobType::MOVE;  one.target = t; }
-        if (_w[i].submit(one)) any = true;
+        if (submit(one)) any = true;
     }
     return any;
 }
@@ -142,6 +157,7 @@ void Dispatcher::settingsChanged(const Settings& s, uint8_t timesMask, uint8_t c
 ControlOutputs Dispatcher::step(const ControlInputs& in) {
     uint32_t now = in.now;
     _nowMs = now;
+    _acts.setNow(now);
     ControlOutputs out = {};
 
     if (!_bootDone) bootStep(in);
@@ -152,6 +168,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
 
     // 비상정지: 버튼 뒤 전압이 없음
     bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, ESTOP_DEBOUNCE_MS);
+    if (pressed != _logEstop) { _logEstop = pressed; note(Act::ESTOP, pressed, 0, 0, in.estopMv); }
     bool wasEstop = _w[0].state() == WinState::ESTOP || _w[1].state() == WinState::ESTOP;
     for (uint8_t i = 0; i < 2; i++) {
         _w[i].setEstop(pressed, now);
@@ -184,6 +201,8 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         ready = ready && _relay.ready();
     }
     _lastRelayOn = out.fetA && out.fetB;
+    uint8_t mc = !_lastRelayOn ? 0 : (_relay.ready() ? 2 : 1);
+    if (mc != _logMc) { _logMc = mc; note(Act::MC, mc, 0, 0, in.relayMv); }
     for (uint8_t i = 0; i < 2; i++) {
         bool run = ready && wo[i].dir != 0;
         out.dir[i] = run ? wo[i].dir : 0;
@@ -200,7 +219,11 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
     if (_bootDone && !_tempFound && _s.temp.sensorAuto) {
         bool ok = in.tempUa >= TEMP_PRESENT_UA && in.tempUa <= TEMP_OVER_UA;
         if (!ok) _tempBadSince = now;
-        else if (now - _tempBadSince >= TEMP_LOSS_MS) { _tempFound = true; _tempBadPending = false; }
+        else if (now - _tempBadSince >= TEMP_LOSS_MS) {
+            _tempFound = true;
+            _tempBadPending = false;
+            _tempValid = false;          // 아래에서 값을 읽으며 돌아온 것으로 남긴다
+        }
     }
     if (_bootDone && _tempFound) {
         bool lost = in.tempUa < TEMP_PRESENT_UA;
@@ -209,13 +232,15 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             if (!_tempBadPending) { _tempBadPending = true; _tempBadSince = now; }
             if (_tempValid && now - _tempBadSince >= TEMP_LOSS_MS) {
                 _tempValid = false;
+                note(Act::TEMP_SENS, over, 0, 0, in.tempUa, _tempValue);
                 for (uint8_t i = 0; i < 2; i++) _w[i].stopTemp(now);   // 그 자리에 멈춤 (2026-12-12 사용자 결정)
                 pushEvent(0, over ? Cause::TEMP_BAD : Cause::TEMP_LOST);
             }
         } else {
             _tempBadPending = false;
-            _tempValid = true;
             _tempValue = TempConv::toTemp(in.tempUa, _s.temp);
+            if (!_tempValid) note(Act::TEMP_SENS, 2, 0, 0, in.tempUa, _tempValue);
+            _tempValid = true;
         }
 
         // 시계를 처음 알거나 달이 바뀌면 그달 평년값 (외기 처음 값, 일교차)
@@ -256,20 +281,59 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         if (_varOn) {
             _vo = _vt.tick(now, in.clockS, _tempValid, _tempValue, _menu || finding, _s.vt, vv);
             // 온도를 모르면 환기를 닫는 잡도 넣지 않는다: 그 자리에 둔다
-            for (uint8_t k = 0; _tempValid && k < _vo.nJobs; k++) _w[_vo.jobs[k].window].submit(_vo.jobs[k]);
+            for (uint8_t k = 0; _tempValid && k < _vo.nJobs; k++) submit(_vo.jobs[k]);
             pauseVar = _vo.pauseReg;
         }
+        noteVar();
         int16_t want = _varOn ? _vo.setT : _s.temp.setT;
         if (want != _regSet) {
+            if (!_varOn) note(Act::TARGET, 0, 0, 0, _regSet, want);
             _regSet = want;
             _temp.setSetpoint(want);
             _temp.decideNow();                     // 목표가 바뀌면 바로 판단
         }
         Job jobs[2];
         uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual || pauseVar || finding, v, jobs);
-        for (uint8_t k = 0; k < n; k++) _w[jobs[k].window].submit(jobs[k]);
+        noteDecide(jobs, n);
+        for (uint8_t k = 0; k < n; k++) submit(jobs[k]);
     }
     return out;
+}
+
+// 온도 판단은 창을 움직일 때만 남긴다 (움직이지 않은 1분 판단은 30초 기록에 있다)
+void Dispatcher::noteDecide(const Job* jobs, uint8_t n) {
+    const TempRec& r = _temp.lastRec();
+    uint8_t f = r.flags & 14;                    // 단순 규칙, 한 창, 밤
+    if (f != _logFlags) { note(Act::TFLAGS, f, _logFlags); _logFlags = f; }
+    if (!n) return;
+    uint8_t move = 0, close = 0;
+    for (uint8_t k = 0; k < n; k++) (jobs[k].type == JobType::CLOSE ? close : move) |= (uint8_t)(1 << jobs[k].window);
+    _acts.add(Act::DECIDE, ACT_NO_WIN, r.flags, move, close, (int32_t)(r.Tm * 100), r.setT, r.q, r.uCmd,
+              (int32_t)(r.uAvg * 1000), r.b);
+}
+
+void Dispatcher::noteVar() {
+    if (!_varOn) {
+        _logStage = VtStage::NONE;
+        _logAm = _logPm = VENT_WAIT;
+        _logHold = false;
+        return;
+    }
+    int16_t t = _tempValid ? _tempValue : TARGET_NONE;
+    const uint8_t cur[2] = { _vo.am, _vo.pm };
+    uint8_t* last[2] = { &_logAm, &_logPm };
+    for (uint8_t i = 0; i < 2; i++) {
+        if (cur[i] == *last[i]) continue;
+        *last[i] = cur[i];
+        if (cur[i] != VENT_WAIT) note(Act::VENT, cur[i], (uint8_t)_vt.ventWhy(i == 1), i, t);
+    }
+    bool hold = _vo.ventLeftS != VENT_LEFT_NONE;
+    if (hold && !_logHold) note(Act::VENT_HOLD, 0, 0, _vo.stage == VtStage::PMV, t, _vo.ventLeftS);
+    _logHold = hold;
+    if (_vo.stage != _logStage) {
+        note(Act::STAGE, (uint8_t)_vo.stage, (uint8_t)_logStage, 0, t, _vo.target);
+        _logStage = _vo.stage;
+    }
 }
 
 void Dispatcher::fillStatus(Status& st) const {

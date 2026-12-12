@@ -27,11 +27,14 @@ Status      s_work;            // 제어 태스크가 채우는 쪽
 Settings    s_pending;         // 화면 태스크가 넘긴 새 설정 (뮤텍스로 보호)
 uint8_t     s_pendTimes = 0, s_pendCal = 0;
 
-// 온도제어 10초 기록 고리 (상태 뮤텍스로 보호)
+// 온도제어 10초 단계 고리 (상태 뮤텍스로 보호)
 const uint8_t REC_RING = 64;
 TempRec     s_recs[REC_RING];
 uint8_t     s_recHead = 0, s_recN = 0;
 uint32_t    s_recDropped = 0;
+// 동작 이벤트 고리 (상태 뮤텍스로 보호). 넘치면 Dispatcher의 고리에서 기다린다
+ActRing     s_acts;
+volatile uint32_t s_actDropped = 0;
 // RTC 시각: 화면 태스크가 넣은 때의 millis와 함께 (상태 뮤텍스로 보호)
 uint32_t    s_clockS = 0, s_clockMs = 0;
 
@@ -59,8 +62,14 @@ void controlLoop(void*) {
     setupWatchdog();
     TickType_t last = xTaskGetTickCount();
     uint32_t clockS = 0, clockMs = 0;          // 상태 복사 때 받아 둔 RTC 시각
+    uint32_t prev = millis();
     for (;;) {
         uint32_t now = millis();
+        if (now - prev >= ACT_LATE_MS) {
+            s_disp.acts().setNow(now);
+            s_disp.acts().add(Act::LATE, ACT_NO_WIN, 0, 0, 0, (int32_t)(now - prev));
+        }
+        prev = now;
 
         // 1. 얼럿을 전부 비우며 처리. 큐가 넘쳤으면 전체 정지로 본다
         bool hadAlert = false;
@@ -68,6 +77,8 @@ void controlLoop(void*) {
         while (xQueueReceive(s_alerts, &a, 0) == pdTRUE) { s_disp.alert(a, now); hadAlert = true; }
         if (s_alertOverflow) {
             s_alertOverflow = false;
+            s_disp.acts().setNow(now);
+            s_disp.acts().add(Act::QUEUE_FULL, ACT_NO_WIN);
             Alert stop = { AlertType::STOP_ALL, 0xFF, Cause::NONE };
             s_disp.alert(stop, now);
             hadAlert = true;
@@ -122,6 +133,9 @@ void controlLoop(void*) {
                 s_recs[(s_recHead + s_recN) % REC_RING] = rec;
                 s_recN++;
             }
+            ActEvent e;
+            while (s_acts.room() && s_disp.acts().pop(e)) s_acts.push(e);
+            s_actDropped = s_disp.acts().dropped();
             clockS = s_clockS; clockMs = s_clockMs;
             xSemaphoreGive(s_statusMutex);
         }
@@ -207,6 +221,16 @@ bool popTempRec(TempRec& r) {
 }
 
 uint32_t tempRecDropped() { return s_recDropped; }
+
+bool popAct(ActEvent& e) {
+    if (!s_statusMutex) return false;
+    xSemaphoreTake(s_statusMutex, portMAX_DELAY);
+    bool ok = s_acts.pop(e);
+    xSemaphoreGive(s_statusMutex);
+    return ok;
+}
+
+uint32_t actDropped() { return s_actDropped; }
 
 void getStatus(Status& out) {
     xSemaphoreTake(s_statusMutex, portMAX_DELAY);

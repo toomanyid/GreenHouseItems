@@ -47,8 +47,10 @@ static bool sameShift(const VarTempSettings& a, const VarTempSettings& b) {
 void VarTemp::startVent(bool pm, uint32_t now, bool tempValid, int16_t temp, const VarTempSettings& s,
                         const WinView v[2], Out& o) {
     uint8_t& st = pm ? _pm : _am;
+    VentWhy& why = pm ? _whyPm : _whyAm;
+    why = VentWhy::NONE;
     // 시작할 때 하한 아래면 하지 않는다 (온도를 모르면 하한을 볼 수 없으므로 하지 않는다)
-    if (!tempValid || temp < s.minT) { st = VENT_SKIP; return; }
+    if (!tempValid || temp < s.minT) { st = VENT_SKIP; why = VentWhy::COLD; return; }
     cs_t open = (cs_t)(pm ? s.pmOpenS : s.amOpenS) * 100;
     uint8_t n = 0;
     for (uint8_t i = 0; i < 2; i++) {
@@ -65,7 +67,7 @@ void VarTemp::startVent(bool pm, uint32_t now, bool tempValid, int16_t temp, con
         j.target = t;
         o.jobs[n++] = j;
     }
-    if (!n) { st = VENT_SKIP; return; }                   // 이미 열려 있음 (또는 움직일 창이 없음)
+    if (!n) { st = VENT_SKIP; why = VentWhy::OPEN_ALREADY; return; }                   // 이미 열려 있음 (또는 움직일 창이 없음)
     o.nJobs = n;
     st = VENT_RUN;
     _phase = OPENING;
@@ -75,7 +77,7 @@ void VarTemp::startVent(bool pm, uint32_t now, bool tempValid, int16_t temp, con
     _openMs = now;
 }
 
-void VarTemp::endVent(const WinView v[2], Out& o) {
+void VarTemp::endVent(VentWhy why, const WinView v[2], Out& o) {
     uint8_t n = 0;
     for (uint8_t i = 0; i < 2; i++) {
         const WinView& w = v[i];
@@ -89,6 +91,7 @@ void VarTemp::endVent(const WinView v[2], Out& o) {
     }
     o.nJobs = n;
     (_ventPm ? _pm : _am) = VENT_DONE;
+    (_ventPm ? _whyPm : _whyAm) = why;
     _phase = IDLE;
 }
 
@@ -106,6 +109,7 @@ VarTemp::Out VarTemp::tick(uint32_t now, uint32_t clockS, bool tempValid, int16_
         // 켜거나 변온관리로 바꿨을 때 이미 지난 환기는 건너뛴다. 새 날(0시)은 둘 다 기다림
         _am = first && tod >= _t.am ? VENT_SKIP : VENT_WAIT;
         _pm = first && tod >= _t.pm ? VENT_SKIP : VENT_WAIT;
+        _whyAm = _whyPm = VentWhy::PASSED;
     } else if (!sameShift(s, _shiftFor)) {
         VarTempRules::applyShift(_t, s);
         _shiftFor = s;
@@ -125,7 +129,7 @@ VarTemp::Out VarTemp::tick(uint32_t now, uint32_t clockS, bool tempValid, int16_
         }
         bool dropped = _t0Valid && tempValid && _t0 - temp >= drop;
         if (dropped || (_phase == HOLD && now - _holdMs >= holdMs)) {
-            endVent(v, o);
+            endVent(dropped ? VentWhy::DROPPED : VentWhy::HELD, v, o);
         } else {
             o.vent = true;
             if (_phase == HOLD) o.ventLeftS = (uint16_t)((holdMs - (now - _holdMs) + 999) / 1000);

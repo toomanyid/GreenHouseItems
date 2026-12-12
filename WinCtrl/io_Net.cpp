@@ -12,6 +12,7 @@
 #include "io_Net.h"
 #include "io_NetRules.h"
 #include "config.h"
+#include "io_Log.h"
 
 using NetRules::TgAct;
 using NetRules::TgMsg;
@@ -70,7 +71,7 @@ static char     s_cmdLine[64] = {};
 static char*    s_rep = nullptr;
 static size_t   s_repLen = 0;
 static bool     s_repCut = false;
-static const uint32_t CMD_WAIT_MS = 180000;      // raw 72시간도 이 안에 만든다
+static const uint32_t CMD_WAIT_MS = 180000;      // raw 3일도 이 안에 만든다
 static const size_t   MSG_MAX = 3500;
 static const size_t   DOC_CHUNK = 1024;           // 파일 보내기: 한 번에 이만큼
 static const uint32_t DOC_PACE_MS = 600;          // 그 사이 쉼 (약 1.7KB/s, 받기가 1~2KB/s인 속도 제한 LTE에 맞춤)
@@ -111,6 +112,7 @@ static void setLast(const char* t) {
     strncpy(s_info.last, t, sizeof(s_info.last) - 1);
     s_info.last[sizeof(s_info.last) - 1] = 0;
     Serial.printf("[net] %s\n", t);
+    ActLog::add(ActLog::NET, "%s", t);
 }
 
 static bool storedSsid(char* out, size_t n) {
@@ -148,6 +150,7 @@ static void onEvent(WiFiEvent_t ev, arduino_event_info_t) {
         s_wpsActive = false;
         WiFi.begin();                              // WPS가 받은 이름과 비밀번호로 (ESP32가 기억함)
         Serial.println("[net] WPS OK, connecting");
+        ActLog::add(ActLog::NET, "WPS 성공, 연결 시도");
         break;
     case ARDUINO_EVENT_WPS_ER_FAILED:
     case ARDUINO_EVENT_WPS_ER_TIMEOUT:
@@ -155,6 +158,7 @@ static void onEvent(WiFiEvent_t ev, arduino_event_info_t) {
         esp_wifi_wps_disable();
         s_wpsActive = false;
         Serial.println("[net] WPS failed or timed out (2 min)");
+        ActLog::add(ActLog::NET, "WPS 실패 또는 2분 지남");
         WiFi.begin();                              // 전에 기억한 것이 있으면 그것으로
         break;
     default:
@@ -202,7 +206,10 @@ static bool send(NetworkClientSecure& cli, const char* token, int64_t chat, cons
         http.end();
     }
     free(form);
-    if (code != 200) Serial.printf("[net] telegram send failed (%d)\n", code);
+    if (code != 200) {
+        Serial.printf("[net] telegram send failed (%d)\n", code);
+        ActLog::add(ActLog::NET, "텔레그램 보내기 실패 (%d)", code);
+    }
     return code == 200;
 }
 
@@ -213,6 +220,7 @@ static void trialPassed() {
     s_trialMagic = 0;
     s_trial = false;
     Serial.println("[net] new firmware reached telegram: trial passed");
+    ActLog::add(ActLog::NET, "새 펌웨어 시험 통과: 텔레그램과 통신됨");
 }
 
 // 부팅 칸을 업데이트 전 것으로 돌린다. 성공하면 true (다시 켜는 것은 부르는 쪽)
@@ -227,6 +235,7 @@ static bool rollBack() {
     }
     if (it) esp_partition_iterator_release(it);
     esp_err_t e = prev ? esp_ota_set_boot_partition(prev) : ESP_FAIL;
+    ActLog::add(ActLog::NET, "새 펌웨어 시험 실패: 이전 펌웨어로 되돌림 (%s)", e == ESP_OK ? "성공" : "칸을 돌리지 못함");
     Serial.printf("[net] trial failed: boot partition back to 0x%lx (%s)\n", (unsigned long)s_prevAddr, e == ESP_OK ? "ok" : "FAILED");
     // 이전 칸을 모르더라도(받은 쪽이 이 코드 전 펌웨어) 부트로더가 시험 중(PENDING_VERIFY)이면 다시 켜기만 해도 되돌린다
     if (e != ESP_OK && !s_pendingVerify) return false;
@@ -245,7 +254,8 @@ static bool sendDocOnce(NetworkClientSecure& cli, const char* token, int64_t cha
         "--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%lld\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n%s\r\n"
         "--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
-        "Content-Type: text/plain\r\n\r\n", B, (long long)chat, B, caption, B, name);
+        "Content-Type: text/plain\r\n\r\n%s", B, (long long)chat, B, caption, B, name,
+        strstr(name, ".txt") ? "\xEF\xBB\xBF" : "");     // 글 파일은 한글이 깨지지 않게 UTF-8 표시(BOM)를 앞에
     int tn = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", B);
     if (hn <= 0 || hn >= (int)sizeof(head)) { snprintf(why, wn, "머리글이 김"); return false; }
     cli.stop();                                       // HTTPClient가 열어 둔 연결이 있으면 닫는다
@@ -296,7 +306,11 @@ static bool sendDoc(NetworkClientSecure& cli, const char* token, int64_t chat, c
                     const char* data, size_t len, const char* caption, char* why, size_t wn) {
     for (uint8_t i = 0; i < 3; i++) {
         if (i) vTaskDelay(pdMS_TO_TICKS(3000));
-        if (sendDocOnce(cli, token, chat, name, data, len, caption, why, wn)) return true;
+        if (sendDocOnce(cli, token, chat, name, data, len, caption, why, wn)) {
+            ActLog::add(ActLog::NET, "파일 보냄: %s %u바이트", name, (unsigned)len);
+            return true;
+        }
+        ActLog::add(ActLog::NET, "파일 보내기 실패 (%u/3번째): %s", (unsigned)(i + 1), why);
     }
     size_t k = strlen(why);
     snprintf(why + k, wn - k, ", 3번 시도");
@@ -335,6 +349,7 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
     for (; tries < OTA_TRIES && !done; tries++) {
         if (tries) {
             Serial.printf("[net] OTA retry %u from %u bytes\n", (unsigned)tries, (unsigned)got);
+            ActLog::add(ActLog::NET, "업데이트 이어 받기 %u번째, %u바이트부터 (%s)", (unsigned)tries, (unsigned)got, why);
             cli.stop();
             vTaskDelay(pdMS_TO_TICKS(2000));
         }
@@ -397,6 +412,7 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
             { Lock l; s_info.otaPct = pct; }
             if (pct / 10 > logged) {
                 logged = pct / 10;
+                ActLog::add(ActLog::NET, "업데이트 받는 중 %u%% (%u/%u바이트)", (unsigned)pct, (unsigned)got, (unsigned)total);
                 Serial.printf("[net] OTA %u%% (%u/%u bytes, %lus)\n", (unsigned)pct, (unsigned)got, (unsigned)total,
                               (unsigned long)((millis() - t0) / 1000));
             }
@@ -427,7 +443,8 @@ static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
          "/status - 지금 상태\n"
          "/err - 에러 기록 (최근 것부터, * 확인 안 함)\n"
          "/time - 시각. /time 2026-12-05 16:00 처럼 맞춤\n"
-         "/raw 24 - 온도제어 10초 기록 최근 24시간 CSV 파일 (기본 1, 최대 72)\n"
+         "/log 3 - 동작 로그 최근 3시간 (기본 24). /log 12-12 13 처럼 날짜와 시만\n"
+         "/raw 24 - 온도제어 30초 기록 최근 24시간 CSV 파일 (기본 1, 최대 72)\n"
          "/wifi - 와이파이와 텔레그램 상태\n"
          "/tg - 봇 설정 보기\n"
          "펌웨어 .bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
@@ -441,7 +458,7 @@ static void runCommand(NetworkClientSecure& cli, const char* token, int64_t chat
     NetRules::toCommand(text, line, sizeof(line));
     { Lock l; memcpy(s_cmdLine, line, sizeof(s_cmdLine)); s_cmdSt = CmdSt::ASKED; }
     bool isRaw = strncmp(line, "raw", 3) == 0;
-    if (isRaw) send(cli, token, chat, "기록을 모으는 중...");
+    if (isRaw || strncmp(line, "log", 3) == 0) send(cli, token, chat, "기록을 모으는 중...");
     char* rep = nullptr;
     size_t len = 0;
     bool cut = false, got = false;
@@ -499,7 +516,14 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
              (unsigned long)POLL_S, (long long)s_offset);
     String body;
     int code = httpGet(cli, api(token, "getUpdates") + q, body, (POLL_S + 10) * 1000);
-    { Lock l; s_info.botOk = code == 200; }
+    static bool s_first = true;
+    bool was;
+    { Lock l; was = s_info.botOk; s_info.botOk = code == 200; }
+    if (s_first || was != (code == 200)) {                  // 바뀔 때만
+        s_first = false;
+        if (code == 200) ActLog::add(ActLog::NET, "텔레그램 연결됨");
+        else ActLog::add(ActLog::NET, "텔레그램 연결 안 됨 (%d)", code);
+    }
     if (code != 200) {
         Serial.printf("[net] telegram poll failed (%d)%s\n", code, code == 401 ? ": bad token" : "");
         vTaskDelay(pdMS_TO_TICKS(code == 401 ? 60000 : 5000));
@@ -510,9 +534,12 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
     s_offset = m.updateId + 1;
     TgAct a = NetRules::decide(m, owner, (uint32_t)(esp_ota_get_next_update_partition(nullptr)
                                                      ? esp_ota_get_next_update_partition(nullptr)->size : 0));
+    if (m.chat && (a == TgAct::STATUS || a == TgAct::HELP || a == TgAct::SERIAL_ONLY))
+        ActLog::add(ActLog::USER, "텔레그램: %s", a == TgAct::STATUS ? "/status" : (a == TgAct::HELP ? "도움말" : "시리얼에서만 되는 명령이라 거절"));
     char txt[160];
     switch (a) {
     case TgAct::IGNORE:
+        if (m.chat) ActLog::add(ActLog::NET, "주인이 아닌 텔레그램 채팅을 무시함");
         if (m.chat) Serial.printf("[net] telegram from chat %lld ignored (not owner)\n", (long long)m.chat);
         break;
     case TgAct::TELL_ID:
@@ -534,6 +561,7 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
         break;
     case TgAct::OTA: {
         ack(cli, token, m.updateId);
+        ActLog::add(ActLog::USER, "텔레그램 업데이트 시작: %s (%lu바이트)", m.fileName, (unsigned long)m.fileSize);
         snprintf(txt, sizeof(txt), "%s (%lu바이트) 받는 중...", m.fileName, (unsigned long)m.fileSize);
         send(cli, token, m.chat, txt);
         setLast("OTA downloading");
@@ -541,6 +569,7 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
         if (ota(cli, token, m, why, sizeof(why))) {
             s_otaMark = OTA_MARK;
             const esp_partition_t* run = esp_ota_get_running_partition();
+            ActLog::add(ActLog::NET, "업데이트 받기 끝: %s", why);
             s_prevAddr = run ? run->address : 0;
             s_trialBoots = 0;
             s_trialMagic = run ? TRIAL_MAGIC : 0;
@@ -552,6 +581,7 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
             snprintf(txt, sizeof(txt), "업데이트 실패: %s\n지금 펌웨어로 계속 돕니다.", why);
             send(cli, token, m.chat, txt);
             setLast("OTA FAILED");
+            ActLog::add(ActLog::NET, "업데이트 실패: %s", why);
         }
         break;
     }
@@ -590,6 +620,12 @@ static void loop(void*) {
 
         // 상태
         bool up = WiFi.status() == WL_CONNECTED;
+        static bool s_wasUp = false;
+        if (up != s_wasUp) {
+            s_wasUp = up;
+            if (up) ActLog::add(ActLog::NET, "와이파이 연결됨 %ddBm", (int)WiFi.RSSI());
+            else ActLog::add(ActLog::NET, "와이파이 끊김");
+        }
         char cur[33];
         bool have = storedSsid(cur, sizeof(cur));
         {
@@ -670,6 +706,9 @@ void begin(const char* token, int64_t owner) {
     if (s_otaMark == OTA_MARK) Serial.println("[net] started after telegram update");
     if (s_trial) Serial.printf("[net] new firmware on trial (boot %lu of %u): must reach telegram within %lu min or it rolls back\n",
                                (unsigned long)s_trialBoots, (unsigned)TRIAL_BOOTS + 1, (unsigned long)(TRIAL_MS / 60000));
+    if (s_trial) ActLog::add(ActLog::NET, "업데이트 뒤 시험 중 (켠 횟수 %lu): %lu분 안에 텔레그램에 붙어야 함", (unsigned long)s_trialBoots,
+                             (unsigned long)(TRIAL_MS / 60000));
+    if (s_rolledBack) ActLog::add(ActLog::NET, "업데이트한 펌웨어가 시험에 실패해 이전 펌웨어로 켜짐");
     if (s_rolledBack) Serial.println("[net] the updated firmware failed its trial: rolled back to this one");
     xTaskCreatePinnedToCore(loop, "net", 12288, nullptr, 1, nullptr, 0);
 }

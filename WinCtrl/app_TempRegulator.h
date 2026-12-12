@@ -17,10 +17,10 @@
 //  - 저온 경보는 두지 않는다 (2026-12-03 사용자 결정: 아침에 데워지는 동안 매일 뜸). 열 부족량 누적만 남긴다
 //  - 추정기가 이상하거나 시계가 없으면 단순 규칙(설정+2℃에서 열고 설정에서 닫기)
 //  - 10초마다(추정기가 도는 때) 기록 한 건(TempRec)을 만든다. 그 입력만으로 PC에서 같은 판단을
-//    다시 돌릴 수 있다 (step10, test/sim/replay_raw.cpp). 3일치를 플래시에 둔다 (2026-12-04 사용자 결정)
+//    다시 돌릴 수 있다 (step10, test/sim/replay_raw.cpp). 플래시에는 30초로 모아 3일치를 둔다 (2026-12-12 사용자 결정, 전에는 10초 3일)
 // ============================================================
 
-// 10초 기록 한 건 (64바이트, 플래시). 앞쪽은 판단의 입력 그대로, 뒤쪽은 판단 결과.
+// 10초 단계 한 건, 30초 기록도 같은 모양 (64바이트, 플래시). 앞쪽은 판단의 입력 그대로, 뒤쪽은 판단 결과.
 // Tm, uAvg는 추정기에 들어간 값 그대로 남기려고 float로 둔다 (온도제어 모형 쪽 float 예외)
 #pragma pack(push, 1)
 struct TempRec {
@@ -48,8 +48,25 @@ struct TempRec {
 #pragma pack(pop)
 // 기록 모양 번호. 2: 일출·일몰 보정이 해에 들어감, mode 비트 2 변온관리, 3 환기 중 (2026-12-06).
 // 보정 분은 기록에 없으므로 다시 돌릴 때 따로 넣는다 (replay_raw rise= set=)
-const uint8_t TEMP_REC_VERSION = 2;
+// 3: 30초 기록 (2026-12-12 사용자 결정, TempRecPack이 10초 단계 3개를 모음). 10초 단계 자체는 2로 남긴다
+const uint8_t TEMP_STEP_VERSION = 2;
+const uint8_t TEMP_REC_VERSION = 3;
 const uint32_t TEMP_REC_UPTIME = 0x80000000u;
+
+// 10초 단계를 모아 플래시에 남길 30초 기록으로 만든다 (2026-12-12). 추정기와 판단은 그대로 10초, 1분으로 돈다.
+// 온도, 개도, 예측 오차는 평균, dtMs는 합(65535에서 멈춤), 판단·긴급 닫기와 MOVE·CLOSE는 그 30초에 있었으면 1,
+// 나머지는 마지막 값
+class TempRecPack {
+public:
+    bool add(const TempRec& r, TempRec& out);   // 30초가 차면 out을 채우고 true
+    bool flush(TempRec& out);                   // 덜 찬 것도 꺼낸다 (다시 켜기 전)
+private:
+    TempRec  _last = {};
+    float    _T = 0, _u = 0;
+    int32_t  _innov = 0;
+    uint32_t _dt = 0;
+    uint8_t  _n = 0, _flags = 0, _win[2] = { 0, 0 };
+};
 
 struct TrParams {
     float setMargin = 0.0f;          // 실제 목표 = 설정 + 이만큼 (사양 1.0, 2026-12-04 사용자 결정으로 0: 설정 그대로)

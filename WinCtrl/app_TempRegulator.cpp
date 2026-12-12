@@ -298,6 +298,37 @@ void TempRegulator::fillRec(uint32_t now, uint32_t clockS, float Tm, float uAvg,
     r.flags = (uint8_t)((_started ? 1 : 0) | (_log.fallback ? 2 : 0) | (_log.oneWin ? 4 : 0)
                         | (_log.night ? 8 : 0) | (decided && _log.emergency ? 16 : 0) | (clockS ? 32 : 0)
                         | (decided ? 64 : 0) | (paused ? 128 : 0));
-    r.mode = (uint8_t)(TEMP_REC_VERSION << 4);
+    r.mode = (uint8_t)(TEMP_STEP_VERSION << 4);
     _recNew = true;
+}
+
+bool TempRecPack::add(const TempRec& r, TempRec& out) {
+    _last = r;
+    _T += r.Tm;
+    _u += r.uAvg;
+    _innov += r.innov;
+    _dt += r.dtMs;
+    _flags |= r.flags & (64 | 16);
+    for (uint8_t i = 0; i < 2; i++) _win[i] |= r.win[i] & (8 | 16);
+    _n++;
+    // 10초 단계는 조금씩 늦으므로 3개로 센다. 센서가 끊겨 단계가 길었으면 시간으로
+    return (_n >= 3 || _dt >= 30000) ? flush(out) : false;
+}
+
+bool TempRecPack::flush(TempRec& out) {
+    if (_n == 0) return false;
+    out = _last;
+    out.Tm = _T / _n;
+    out.uAvg = _u / _n;
+    out.innov = (int16_t)(_innov / _n);
+    out.dtMs = (uint16_t)(_dt > 65535 ? 65535 : _dt);
+    out.flags |= _flags;
+    for (uint8_t i = 0; i < 2; i++) { out.win[i] |= _win[i]; _win[i] = 0; }
+    out.mode = (uint8_t)((out.mode & 0x0F) | (TEMP_REC_VERSION << 4));
+    _T = _u = 0;
+    _innov = 0;
+    _dt = 0;
+    _n = 0;
+    _flags = 0;
+    return true;
 }

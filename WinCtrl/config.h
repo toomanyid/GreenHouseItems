@@ -5,7 +5,7 @@
 //  버전과 제품명
 // ============================================================
 const uint8_t  FW_VERSION_MAJOR = 1;
-const uint8_t  FW_VERSION_MINOR = 2;      // 01.02로 표시 (2026-12-12, 위치 찾기). 01.01은 2026-12-10 변온관리와 하강 흘러내림, 그 전은 00.90
+const uint8_t  FW_VERSION_MINOR = 3;      // 01.03으로 표시 (2026-12-12, 동작 로그와 30초 기록). 01.02는 같은 날 위치 찾기, 01.01은 2026-12-10 변온관리와 하강 흘러내림, 그 전은 00.90
 #define PRODUCT_NAME "WIN CTRL"            // 10글자까지 (임시)
 
 // ============================================================
@@ -32,6 +32,8 @@ const pct_t    PCT_UNKNOWN = -1;             // 위치 모름
 const uint32_t CONTROL_PERIOD_MS     = 10;
 const uint32_t UI_PERIOD_MS          = 20;
 const uint32_t SOFT_START_MS         = 600;
+const uint32_t ACT_LATE_MS           = 500;   // 동작 로그: 제어 주기가 이만큼 밀리면 남긴다
+const uint32_t ACT_RUN_NOTE_MS       = 2000;  // 동작 로그: 출발하고 이만큼 뒤 전류를 한 번 남긴다 (2026-12-12)
 const uint32_t REVERSE_WAIT_MS       = 1000;  // 방향 전환 정지 시간 (전원 켠 뒤 첫 구동 전에도)
 const uint32_t FIND_RETRY_MS         = 60000; // 위치 찾기가 안 됐을 때(무전류, 시간 초과) 다시 해 보는 간격 (임시, 2026-12-12)
 const uint32_t RELAY_SETTLE_MS       = 100;   // 주 차단 MC를 붙인 뒤 구동까지

@@ -73,7 +73,7 @@ static void test_decide() {
 static void test_commands() {
     TgMsg m = {};
     m.chat = 111;
-    const char* cmd[] = { "/time", "/time 2026-12-05 16:00", "/raw", "/raw 24", "/raw@WinCtrl_001_bot 24", "/err", "/wifi", "/tg", "ERR" };
+    const char* cmd[] = { "/time", "/time 2026-12-05 16:00", "/raw", "/raw 24", "/log", "/log 3", "/log 12-12 13", "/raw@WinCtrl_001_bot 24", "/err", "/wifi", "/tg", "ERR" };
     for (const char* t : cmd) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::COMMAND); }
     const char* serialOnly[] = { "/wifi home 1234", "/wifi forget", "/tg token 1:A", "/tg chat 5", "/wps", "/d1", "/d3", "/d", "/d?" };
     for (const char* t : serialOnly) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::SERIAL_ONLY); }

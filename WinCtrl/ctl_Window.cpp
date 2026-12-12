@@ -42,6 +42,8 @@ void Window::begin(uint8_t index, Model model, uint32_t now) {
     useSettings(_raw);              // 모델이 정해졌으므로 기본값을 다시 채운다
     _state = WinState::IDLE;
     _posState = PosState::UNKNOWN;
+    _jobOpen = false;
+    _lastCut = Cut::NONE;
     _bootGuardMs = now + REVERSE_WAIT_MS;     // 전원을 켠 뒤 첫 구동 전에도 1초를 기다린다
     _lastTickMs = now;
 }
@@ -64,6 +66,7 @@ void Window::settingsChanged(const WindowSettings& s, bool timesChanged, bool ca
 void Window::decideAbsentAtBottom(uint32_t now) {
     (void)now;
     _known = Known::ABSENT;
+    note(Act::SENSOR_KNOWN, 0);
     // 에러 기록이 있고 설정이 "자동"인데 센서가 없으면 다시 에러를 내고 없는 것처럼 동작한다
     if (_sensorHistory) {
         _sensorErrMode = true;
@@ -93,13 +96,15 @@ bool Window::submit(const Job& job) {
 
 void Window::stop(uint32_t now) {
     _pendingValid = false;
+    bool held = _findHold;
     // 사용자가 세웠으면 위치 찾기를 바로 다시 시작하지 않는다 (지그재그가 유일한 정지인 50W에서 세울 수 있게)
     forgetFind();
     if (_posState == PosState::UNKNOWN && _state != WinState::CALIBRATING && _state != WinState::FAULT
         && !(_state == WinState::REVERSE_WAIT && _resume == WinState::CALIBRATING)) _findHold = true;
+    if (_findHold && !held) note(Act::FIND_HOLD);
     switch (_state) {
     case WinState::FAULT:
-        if (_fPhase != FaultPhase::HOLD) { cut(now); _fPhase = FaultPhase::HOLD; }
+        if (_fPhase != FaultPhase::HOLD) { cut(now, Cut::USER); _fPhase = FaultPhase::HOLD; }
         return;
     case WinState::ESTOP:
         return;
@@ -115,7 +120,7 @@ void Window::stop(uint32_t now) {
             calFail(Cause::NONE, now);
             return;
         }
-        cut(now);
+        cut(now, Cut::USER);
         _goal = Goal::NONE;
         settleIdle();
         return;
@@ -124,7 +129,8 @@ void Window::stop(uint32_t now) {
 
 void Window::clearFault(uint32_t now) {
     if (_state != WinState::FAULT) return;
-    cut(now);
+    note(Act::FAULT_CLEAR, (uint8_t)_fault);
+    cut(now, Cut::OTHER);
     _fault = Cause::NONE;
     _fPhase = FaultPhase::HOLD;
     _clearMs = now;
@@ -138,6 +144,7 @@ void Window::restoreFault(Cause c) {
     _state = WinState::FAULT;
     _fault = c;
     _fPhase = FaultPhase::HOLD;
+    note(Act::FAULT_RESTORE, (uint8_t)c);
 }
 
 void Window::recheckSensor() {
@@ -152,7 +159,7 @@ void Window::setEstop(bool on, uint32_t now) {
         if (_state == WinState::ESTOP) return;
         _resync = false;
         if (_state == WinState::FAULT) {
-            if (_fPhase != FaultPhase::HOLD) { cut(now); _fPhase = FaultPhase::HOLD; }
+            if (_fPhase != FaultPhase::HOLD) { cut(now, Cut::ESTOP); _fPhase = FaultPhase::HOLD; }
             return;
         }
         bool cal = _state == WinState::CALIBRATING
@@ -164,7 +171,7 @@ void Window::setEstop(bool on, uint32_t now) {
             _finding = false;
             _findResume = true;
         }
-        cut(now);
+        cut(now, Cut::ESTOP);
         _goal = Goal::NONE;
         _pendingValid = false;
         if (cal) {
@@ -184,7 +191,7 @@ void Window::setEstop(bool on, uint32_t now) {
 void Window::stopTemp(uint32_t now) {
     if (_pendingValid && _pending.source == JobSource::TEMP_CONTROL) _pendingValid = false;
     if (_finding || _goal == Goal::NONE || _goalSource != JobSource::TEMP_CONTROL || !isMovingState(_state)) return;
-    cut(now);
+    cut(now, Cut::TEMP_LOST);
     _goal = Goal::NONE;
     settleIdle();
 }
@@ -209,6 +216,9 @@ WindowOutputs Window::tick(const WindowInputs& in) {
         _driveStartMs = now;
         _driveStartPos = _pos;
         _mon.start();
+        _runNoted = false;
+        note(Act::DRIVE, (uint8_t)_state, _state == WinState::CALIBRATING ? (uint8_t)_cal.phase : (uint8_t)_hPhase,
+             _dir < 0, _pos, pctNow(), _cal.pauses);
     }
 
     // 3. 원점 센서
@@ -216,6 +226,10 @@ WindowOutputs Window::tick(const WindowInputs& in) {
 
     // 4. 구동 중 판정
     if (_dir != 0 && !_waitRelay) checkRunning(in);
+    if (_dir != 0 && !_waitRelay && !_runNoted && now - _driveStartMs >= ACT_RUN_NOTE_MS) {
+        _runNoted = true;
+        note(Act::RUN, 0, 0, _dir < 0, _mon.average(), _pos, pctNow());
+    }
 
     // 5. 다음 목표
     applyPending(now);
@@ -252,8 +266,40 @@ WindowOutputs Window::tick(const WindowInputs& in) {
                                                 || _cal.phase == CalPhase::PAUSE))
         || (_state == WinState::FAULT && _fPhase != FaultPhase::HOLD);
 
+    if (_s.homeSensAuto && in.sensor != _lastSensor) note(Act::SENSOR, (uint8_t)in.sensor);
+    if (_jobOpen && !isMovingState(_state)) noteEnd(now);
     _lastSensor = in.sensor;
     return out;
+}
+
+// ============================================================
+//  동작 로그 (2026-12-12). 읽기만 하고 동작은 바꾸지 않는다
+// ============================================================
+int32_t Window::pctOf(cs_t pos) const {
+    return pos <= 0 ? 0 : SettingsRules::pctFromPos(pos, _s.homeTime, maxPos());
+}
+
+void Window::noteJob(const Job& j, Goal g, cs_t t, bool moving, uint32_t now) {
+    if (!moving) _jobMs = now;
+    _jobOpen = true;
+    _jobCal = j.type == JobType::CALIBRATE;
+    _lastCut = Cut::NONE;
+    note(Act::JOB, (uint8_t)j.type, (uint8_t)j.source, moving, _pos, pctNow(), g == Goal::TARGET ? t : 0,
+         g == Goal::TARGET ? pctOf(t) : 0);
+}
+
+void Window::noteJudge(Cause c, int32_t limitMa, uint32_t now) {
+    note(Act::JUDGE, (uint8_t)c, 0, _dir < 0, _mon.average(), limitMa, (int32_t)(now - _driveStartMs), _pos, pctNow());
+}
+
+void Window::noteEnd(uint32_t now) {
+    _jobOpen = false;
+    if (_jobCal) {
+        note(Act::CAL1, (uint8_t)_cal.phase, (uint8_t)_cal.failCause, _cal.outOfRange, _cal.upTime, _cal.downTime,
+             _cal.iMaxUp, _cal.iMaxDn, _cal.iAvgUp, _cal.iAvgDn);
+        note(Act::CAL2, 0, _cal.pauses, 0, _cal.upTime2, _cal.downStopRun, _cal.drift, _cal.sensorRun);
+    }
+    note(Act::END, (uint8_t)_state, (uint8_t)_lastCut, 0, _pos, pctNow(), (int32_t)((now - _jobMs) / 10));
 }
 
 // ============================================================
@@ -272,7 +318,8 @@ void Window::startDrive(int8_t dir, uint32_t now) {
     _mon.reset();
 }
 
-void Window::cut(uint32_t now) {
+void Window::cut(uint32_t now, Cut why) {
+    _lastCut = why;
     if (_dir != 0 && !_waitRelay) {
         _lastCutDir = _dir;
         _lastCutMs = now;
@@ -283,6 +330,8 @@ void Window::cut(uint32_t now) {
         _pos -= driftPos();
         if (_pos < 0) _pos = 0;
     }
+    if (_dir != 0) note(Act::CUT, (uint8_t)why, _waitRelay, _dir < 0, _waitRelay ? 0 : runCs(), _pos, pctNow(), _moveMax,
+                        _mon.settledAvg());
     _dir = 0;
     _duty = 0;
     _waitRelay = false;
@@ -317,7 +366,7 @@ bool Window::needWait(int8_t dir, uint32_t now) const {
 }
 
 void Window::goReverseWait(WinState resume, int8_t dir, uint32_t now) {
-    if (_dir != 0) cut(now);
+    if (_dir != 0) cut(now, Cut::REVERSE);
     _state = WinState::REVERSE_WAIT;
     _resume = resume;
     _resumeDir = dir;
@@ -364,6 +413,8 @@ void Window::tickFind(uint32_t now) {
         _goalSource = JobSource::ENCODER;
         _goal = Goal::TARGET;
         _target = _findTarget;
+        note(Act::FIND, 2);
+        _jobOpen = true; _jobCal = false; _jobMs = now; _lastCut = Cut::NONE;
         beginGoal(now);
         return;
     }
@@ -371,6 +422,8 @@ void Window::tickFind(uint32_t now) {
     if (_findWait && (int32_t)(now - _findNextMs) < 0) return;
     _findWait = false;
     if (!_findResume) { _findRun = 0; _findDone = false; }
+    note(Act::FIND, _findResume ? 1 : 0, 0, 0, _findRun);
+    _jobOpen = true; _jobCal = false; _jobMs = now; _lastCut = Cut::NONE;
     _findResume = false;
     _finding = true;
     _goalSource = JobSource::ENCODER;
@@ -386,11 +439,13 @@ void Window::tickFind(uint32_t now) {
 
 void Window::findAt(cs_t base, cs_t run) {
     cs_t pos = base + (cs_t)((int64_t)(_findRun + run) * _s.upTime / _s.downTime);   // 하강 시간을 상승 기준 위치로
+    cs_t calc = pos;
     if (pos > limitPos()) pos = limitPos();
     if (pos < _s.homeTime) pos = _s.homeTime;
     _findTarget = pos;
     _target = pos;
     _findDone = true;
+    note(Act::FIND_AT, 0, 0, 0, _findRun + run, calc, pos, pctOf(pos));
 }
 
 void Window::beginGoal(uint32_t now) {
@@ -446,6 +501,7 @@ void Window::applyPending(uint32_t now) {
         _calMark = false;
         _posState = PosState::UNKNOWN;
         _goal = Goal::NONE;
+        noteJob(j, Goal::NONE, 0, false, now);
         startState(WinState::CALIBRATING, -1, now);
         return;
     }
@@ -463,12 +519,19 @@ void Window::applyPending(uint32_t now) {
     }
     _goalSource = j.source;
 
+    // 로그: 움직이는 중에 목표가 바뀐 것은 먼저, 서 있다가 출발하는 것은 정말 움직일 때만 남긴다
+    // (온도제어는 움직일 것이 없는 목표를 매 분 다시 넣을 수 있다)
+    bool moving = isMovingState(_state);
+    if (moving && (g != _goal || (g == Goal::TARGET && t != _target))) noteJob(j, g, t, true, now);
+
     switch (_state) {
     case WinState::IDLE:
     case WinState::LIMIT:
         _goal = g;
         _target = t;
         beginGoal(now);
+        if (isMovingState(_state)) noteJob(j, g, t, false, now);
+        else if (j.source == JobSource::ENCODER) note(Act::JOB_NONE, 0, 0, 0, _pos, pctNow());
         break;
 
     case WinState::REVERSE_WAIT:
@@ -486,7 +549,7 @@ void Window::applyPending(uint32_t now) {
             _goal = Goal::TARGET;
             _target = t;
             int8_t nd = t > _pos ? 1 : (t < _pos ? -1 : 0);
-            if (nd == 0) { cut(now); _goal = Goal::NONE; settleIdle(); }
+            if (nd == 0) { cut(now, Cut::ARRIVED); _goal = Goal::NONE; settleIdle(); }
             else if (nd != _dir) goReverseWait(WinState::MOVING, nd, now);
             // 방향이 같으면 목표만 바꾼다
         }
@@ -510,7 +573,7 @@ void Window::applyPending(uint32_t now) {
         if (_posState == PosState::VALID) {
             if (t < _pos) _state = WinState::MOVING;
             else if (t > _pos) goReverseWait(WinState::MOVING, +1, now);
-            else { cut(now); _goal = Goal::NONE; settleIdle(); }
+            else { cut(now, Cut::ARRIVED); _goal = Goal::NONE; settleIdle(); }
         }
         // 위치를 모르면 닫힌 뒤 그 목표로 간다
         break;
@@ -534,12 +597,16 @@ void Window::handleSensor(const WindowInputs& in) {
     SensorState s = in.sensor;
     // 입력이 ON이 되면 센서 "있음"으로 정한다
     if (_known == Known::UNDECIDED && _s.homeSensAuto && !_sensorErrMode && s == SensorState::PRESENT)
+    {
         _known = Known::PRESENT;
+        note(Act::SENSOR_KNOWN, 1);
+    }
     if (!sensorActive()) return;
     if (s == SensorState::UNKNOWN) return;           // 전원 켠 직후 첫 판정 전
     // 올라가며 센서가 "없음"으로 바뀌는 순간: 센서 지점으로 고쳐 쓴다
     if (_lastSensor == SensorState::PRESENT && s == SensorState::ABSENT && _dir > 0 && !_waitRelay) {
         _passedThisTick = true;
+        note(Act::PASS, 0, 0, 0, sensorPoint());
         if (_state != WinState::CALIBRATING) {
             _pos = sensorPoint();
             _acc = 0;
@@ -583,12 +650,14 @@ void Window::checkRunning(const WindowInputs& in) {
     if (_mon.everFlowed()) _bottomGuess = false;      // 전류가 흘렀으니 모터와 24V는 살아 있다
 
     if (in.driverFault) {
-        if (backoff) { cut(now); _fPhase = FaultPhase::HOLD; }
+        noteJudge(Cause::DRIVER, 0, now);
+        if (backoff) { cut(now, Cut::DRIVER); _fPhase = FaultPhase::HOLD; }
         else raiseFault(Cause::DRIVER, now);
         return;
     }
     if (!backoff && _mon.pastStartup() && _mon.windowFull()
         && _mon.average() > (cal ? fixedLimitMa() : overloadMa(_dir))) {
+        noteJudge(Cause::OVERLOAD, cal ? fixedLimitMa() : overloadMa(_dir), now);
         overload(now);
         return;
     }
@@ -608,18 +677,20 @@ void Window::checkRunning(const WindowInputs& in) {
     uint32_t limit = cal ? CAL_TIMEOUT_MS : maxRunMs();
     if (limit == 0) limit = MAX_RUN_FALLBACK_MS;
     if (!backoff && now - _driveStartMs > limit) {
+        noteJudge(Cause::TIMEOUT, 0, now);
         if (cal) calFail(Cause::TIMEOUT, now);
         else warnStop(Cause::TIMEOUT, now, true);     // 경고만. 위치를 모름으로 돌려 다음 이동 때 원점부터
     }
 }
 
 void Window::onNoCurrent(uint32_t now, SensorState sensor) {
-    if (_state == WinState::FAULT) { cut(now); _fPhase = FaultPhase::HOLD; return; }
+    noteJudge(Cause::NO_CURRENT, NO_CURRENT_MA, now);
+    if (_state == WinState::FAULT) { cut(now, Cut::NO_CURRENT); _fPhase = FaultPhase::HOLD; return; }
 
     if (_dir < 0) {
         // 측정의 첫 하강: 이미 하한에 있어 전류가 흐르지 않음
         if (_state == WinState::CALIBRATING && _cal.phase == CalPhase::DOWN_FIRST) {
-            cut(now);
+            cut(now, Cut::END_STOP);
             _atLimit = -1;
             calAtBottom(sensor, now);
             return;
@@ -634,7 +705,7 @@ void Window::onNoCurrent(uint32_t now, SensorState sensor) {
     }
     // 끊고 쉬며 내리다 쉬는 동안 bottom까지 흘러내렸으면 다시 출발해도 전류가 없다: bottom으로 본다
     if (_state == WinState::CALIBRATING && _cal.phase == CalPhase::DOWN2 && _dir < 0 && _cal.pauses > 0) {
-        cut(now);
+        cut(now, Cut::END_STOP);
         _atLimit = -1;
         calFinish(0);
         return;
@@ -654,14 +725,14 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
     int8_t d = _dir;
     _atLimit = d;                       // 내장 리밋에 닿아 섰다 (다음에 반대로 떠날 때 LIMIT_RELEASE_MS)
 
-    if (_state == WinState::FAULT) { cut(now); _fPhase = FaultPhase::HOLD; return; }
+    if (_state == WinState::FAULT) { cut(now, Cut::END_STOP); _fPhase = FaultPhase::HOLD; return; }
 
     if (_state == WinState::CALIBRATING) {
         // 끊김을 확인하는 동안(전속 기준 한 주기에 1cs) 쌓인 시간은 뺀다
         cs_t run = runCs() - _mon.lowRun();
         int32_t imax = _mon.settledMax();
         int32_t iavg = _mon.settledAvg();
-        cut(now);
+        cut(now, Cut::END_STOP);
         switch (_cal.phase) {
         case CalPhase::DOWN_FIRST:
             calAtBottom(sensor, now);
@@ -697,7 +768,7 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
     if (_finding && !_findDone && d < 0 && _state == WinState::HOMING)
         findAt(0, _mon.everFlowed() ? runCs() - _mon.lowRun() : 0);
 
-    cut(now);
+    cut(now, Cut::END_STOP);
     if (d < 0) {
         // 하한에서 전류가 끊김: 닫힘
         _posState = PosState::CLOSED;
@@ -746,6 +817,7 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
         // 목표로 간다. 자동 운전이 멈추지 않게 하려는 것이다. 몇 번이든 이렇게 한다 (2026-11-26)
         if (valid && _state == WinState::MOVING) {
             _resync = true;
+            note(Act::RESYNC, (int64_t)calc * 2 >= (int64_t)maxPos(), 0, 0, calc, maxPos());
             if ((int64_t)calc * 2 >= (int64_t)maxPos()) {
                 beginGoal(now);                         // top 쪽: 지금 top에 있다고 보고 목표로 (내려감)
             } else {
@@ -766,7 +838,7 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
 
 // 과전류가 아닌 이상: 그 한 번의 구동만 끝내고 경고를 낸다. 창은 다음 이동을 받는다 (스펙 6절, 2026-11-28)
 void Window::warnStop(Cause c, uint32_t now, bool forgetPos) {
-    cut(now);
+    cut(now, c == Cause::TIMEOUT ? Cut::TIMEOUT : Cut::NO_CURRENT);
     if (forgetPos) _posState = PosState::UNKNOWN;
     _goal = Goal::NONE;
     _pendingValid = false;
@@ -774,6 +846,7 @@ void Window::warnStop(Cause c, uint32_t now, bool forgetPos) {
     _findResume = false;
     _findWait = true;                  // 바로 되풀이하지 않고 조금 뒤 다시 찾는다
     _findNextMs = now + FIND_RETRY_MS;
+    if (_posState == PosState::UNKNOWN && _findAllowed && hasMotorTimes()) note(Act::FIND_WAIT);
     pushEvent(c);
 }
 
@@ -806,7 +879,7 @@ void Window::raiseFault(Cause c, uint32_t now) {
         _cal.failCause = c;
         _posState = PosState::UNKNOWN;
     }
-    cut(now);
+    cut(now, c == Cause::DRIVER ? Cut::DRIVER : Cut::OVERLOAD);
     // 해제 후 바로 다시 고장 나면 위치를 "모름"으로 돌린다
     if (_everCleared && now - _clearMs < REFAULT_WINDOW_MS) _posState = PosState::UNKNOWN;
     _resync = false;
@@ -828,7 +901,8 @@ void Window::overload(uint32_t now) {
 }
 
 void Window::calFail(Cause c, uint32_t now) {
-    cut(now);
+    cut(now, c == Cause::NONE ? Cut::USER : (c == Cause::TIMEOUT ? Cut::TIMEOUT
+             : (c == Cause::NO_CURRENT ? Cut::NO_CURRENT : (c == Cause::SENSOR ? Cut::SENSOR : Cut::OTHER))));
     _cal.phase = CalPhase::FAILED;
     _cal.failCause = c;
     _posState = PosState::UNKNOWN;
@@ -892,7 +966,7 @@ void Window::tickMoving(const WindowInputs& in) {
             hit = true;
         }
         if (hit) {
-            cut(now);
+            cut(now, Cut::LIMIT);
             _goal = Goal::NONE;
             _finding = false;
             _state = WinState::LIMIT;
@@ -903,7 +977,7 @@ void Window::tickMoving(const WindowInputs& in) {
     // 내려갈 때는 흘러내림만큼 먼저 끊어 목표에 서게 한다 (2026-12-10)
     bool arrived = (_dir > 0 && _pos >= _target) || (_dir < 0 && !_waitRelay && _pos - driftPos() <= _target);
     if (arrived) {
-        cut(now);
+        cut(now, Cut::ARRIVED);
         _goal = Goal::NONE;
         settleIdle();
     }
@@ -989,7 +1063,7 @@ void Window::tickCalibrating(const WindowInputs& in) {
         // 구간 끝: 끊고 쉰다. 마지막 구간은 bottom(전류 끊김)까지 간다
         if (_cal.pauses < CAL_PAUSE_COUNT && _dir < 0 && !_waitRelay && runCs() >= _calSeg) {
             _calSum += runCs();
-            cut(now);
+            cut(now, Cut::CAL_PAUSE);
             _cal.pauses++;
             _cal.phase = CalPhase::PAUSE;
         }
@@ -1017,7 +1091,7 @@ void Window::tickFault(const WindowInputs& in) {
         break;
     case FaultPhase::BACKOFF_RUN:
         if (!_waitRelay && _dir != 0 && now - _driveStartMs >= OVERLOAD_BACKOFF_MS) {
-            cut(now);
+            cut(now, Cut::BACKOFF);
             _fPhase = FaultPhase::HOLD;
         }
         break;

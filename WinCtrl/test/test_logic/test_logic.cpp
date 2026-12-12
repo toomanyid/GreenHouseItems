@@ -426,7 +426,7 @@ static void test_dispatcher_temp_records() {
     CHECK(r.time >= s.clockS && r.time < s.clockS + 20);
     CHECK(fabsf(r.Tm - 25.0f) < 0.01f && r.setT == st.temp.setT);
     CHECK((r.flags & 1) && (r.flags & 32) && !(r.flags & 64));    // 돌아감, RTC, 아직 판단 안 함
-    CHECK((r.mode >> 4) == TEMP_REC_VERSION && (r.mode & 3) == 0);
+    CHECK((r.mode >> 4) == TEMP_STEP_VERSION && (r.mode & 3) == 0);
     CHECK((r.win[0] & 1) && ((r.win[0] >> 1) & 3) == (uint8_t)PosState::UNKNOWN);
 
     // 10초마다 한 건, 1분이 지나면 판단 (flags 64)
