@@ -219,6 +219,7 @@ private:
     uint32_t _dbgLastSt = 0;
     Cause warnFor(uint8_t w) const;
     bool errorScreen() const;
+    Cause tempWarnOnly() const;
     bool alarmOn() const;
     void logLcd(const char* what) const;
     void ackOne();
@@ -317,6 +318,7 @@ private:
 
     // 평소 화면
     Item     _item = Item::SYNC;
+    bool     _tempFallback = false;      // 온도 센서가 없어 잠시 수동으로 와 있음
     uint8_t  _savedItem = SAVED_VAR;
     int8_t   _modeSent = -1;      // 제어 쪽에 알린 모드 (TEMP_MODE_*)
     bool     _editTemp = false;
@@ -448,14 +450,22 @@ Cause Ui::warnFor(uint8_t w) const {
     return c;
 }
 
-// 작은 글씨 화면으로 바꿀 고장이나 에러가 있는지. 온도 센서 에러는 --.-C로만 알린다 (스펙 7절)
+// 경고 화면으로 바꿀 고장이나 에러가 있는지. 온도 센서 에러도 확인할 때까지 보인다 (2026-12-12, 전에는 --.-C로만)
 bool Ui::errorScreen() const {
-    if (anyFault()) return true;
+    return anyFault() || _log.hasUnacked();
+}
+
+// 창 경고와 고장은 없고 온도 센서 에러만 미확인이면 그 원인
+Cause Ui::tempWarnOnly() const {
+    if (anyFault()) return Cause::NONE;
+    Cause c = Cause::NONE;
     for (uint8_t i = 0; i < _log.count(); i++) {
         const ErrorEntry& e = _log.at(i);
-        if (!e.acked && e.cause != Cause::TEMP_LOST && e.cause != Cause::TEMP_BAD) return true;
+        if (e.acked) continue;
+        if (e.cause != Cause::TEMP_LOST && e.cause != Cause::TEMP_BAD) return Cause::NONE;
+        c = e.cause;
     }
-    return false;
+    return c;
 }
 
 // 백라이트를 깜빡일 것: 고장, 에러, 비상정지
@@ -1349,6 +1359,7 @@ void Ui::selectItem(Item it, bool user, uint32_t now) {
     _item = it;
     sendMode();
     if (user) {
+        _tempFallback = false;
         uint8_t v = it == Item::TEMP ? SAVED_TEMP : (it == Item::VAR ? SAVED_VAR : SAVED_SYNC);
         if (v != _savedItem && Store::saveUiItem(v)) _savedItem = v;
     }
@@ -1559,7 +1570,12 @@ void Ui::commitPos(uint32_t now) {
 
 void Ui::mainTick(uint32_t now) {
     // 온도 센서가 없으면 온도 항목이 없다 (저장한 값은 그대로 둔다)
-    if (tempMode() && _st.bootDone && !hasTemp()) selectItem(Item::SYNC, false, now);
+    if (tempMode() && _st.bootDone && !hasTemp()) { selectItem(Item::SYNC, false, now); _tempFallback = true; }
+    // 센서가 없어 수동으로 와 있었으면, 센서가 돌아왔을 때 저장된 모드로 되돌린다 (2026-12-12)
+    else if (_tempFallback && hasTemp()) {
+        _tempFallback = false;
+        selectItem(_savedItem == SAVED_TEMP ? Item::TEMP : (_savedItem == SAVED_VAR ? Item::VAR : Item::SYNC), false, now);
+    }
 
     // 입력 확정: 2초 동안 변경 없음
     if (_editTemp && now - _editMs >= INPUT_COMMIT_MS) commitTemp();
@@ -1588,6 +1604,14 @@ void Ui::drawMain() {
 
 void Ui::drawSmall() {
     char line[17];
+    Cause t = tempWarnOnly();
+    if (t != Cause::NONE) {
+        snprintf(line, sizeof(line), "%-16s", Fmt::faultLong(t));
+        _lcd.setLine(0, line);
+        // 센서가 돌아왔으면 돌아왔다고 보인다
+        _lcd.setLine(1, _st.temp.found && _st.temp.valid ? "SENSOR OK NOW   " : "TEMP CTRL STOP  ");
+        return;
+    }
     for (uint8_t i = 0; i < 2; i++) {
         Fmt::smallLine(line, _st.win[i], (uint8_t)(i + 1), warnFor(i));
         _lcd.setLine(i, line);

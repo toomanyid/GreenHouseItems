@@ -55,6 +55,7 @@ void Window::settingsChanged(const WindowSettings& s, bool timesChanged, bool ca
         _cal.phase = CalPhase::NONE;
     } else if (timesChanged) {
         _posState = PosState::UNKNOWN;
+        forgetFind();
     }
     if (_state == WinState::IDLE || _state == WinState::LIMIT) settleIdle();
 }
@@ -92,6 +93,10 @@ bool Window::submit(const Job& job) {
 
 void Window::stop(uint32_t now) {
     _pendingValid = false;
+    // 사용자가 세웠으면 위치 찾기를 바로 다시 시작하지 않는다 (지그재그가 유일한 정지인 50W에서 세울 수 있게)
+    forgetFind();
+    if (_posState == PosState::UNKNOWN && _state != WinState::CALIBRATING && _state != WinState::FAULT
+        && !(_state == WinState::REVERSE_WAIT && _resume == WinState::CALIBRATING)) _findHold = true;
     switch (_state) {
     case WinState::FAULT:
         if (_fPhase != FaultPhase::HOLD) { cut(now); _fPhase = FaultPhase::HOLD; }
@@ -124,6 +129,7 @@ void Window::clearFault(uint32_t now) {
     _fPhase = FaultPhase::HOLD;
     _clearMs = now;
     _everCleared = true;
+    _findWait = false;
     settleIdle();
 }
 
@@ -151,6 +157,13 @@ void Window::setEstop(bool on, uint32_t now) {
         }
         bool cal = _state == WinState::CALIBRATING
                 || (_state == WinState::REVERSE_WAIT && _resume == WinState::CALIBRATING);
+        if (_finding) {
+            // 위치를 찾다 끊김: 내려온 만큼을 적어 두고 풀리면 이어서 한다. 끊은 뒤 흘러내림도 더한다
+            if (!_findDone && _state == WinState::HOMING && _dir < 0 && !_waitRelay && _duty > 0)
+                _findRun += runCs() + _s.driftDn;
+            _finding = false;
+            _findResume = true;
+        }
         cut(now);
         _goal = Goal::NONE;
         _pendingValid = false;
@@ -161,8 +174,19 @@ void Window::setEstop(bool on, uint32_t now) {
         }
         _state = WinState::ESTOP;
     } else if (_state == WinState::ESTOP) {
-        settleIdle();     // 스스로 다시 움직이지 않는다. 위치는 유지한다.
+        // 풀면 바로 동작한다: 위치를 모르거나 찾던 중이면 tickFind가, 알면 온도제어가 이어간다 (2026-12-12 사용자 결정)
+        _findHold = false;
+        _findWait = false;
+        settleIdle();
     }
+}
+
+void Window::stopTemp(uint32_t now) {
+    if (_pendingValid && _pending.source == JobSource::TEMP_CONTROL) _pendingValid = false;
+    if (_finding || _goal == Goal::NONE || _goalSource != JobSource::TEMP_CONTROL || !isMovingState(_state)) return;
+    cut(now);
+    _goal = Goal::NONE;
+    settleIdle();
 }
 
 // ============================================================
@@ -195,6 +219,7 @@ WindowOutputs Window::tick(const WindowInputs& in) {
 
     // 5. 다음 목표
     applyPending(now);
+    tickFind(now);
 
     // 6. 현재 상태의 일
     switch (_state) {
@@ -322,6 +347,52 @@ void Window::startHoming(uint32_t now) {
     startState(WinState::HOMING, -1, now);
 }
 
+// ============================================================
+//  위치 찾기 (2026-12-12)
+//  멈추는 것은 비상정지와 과전류뿐이다. 그 밖에 위치를 모르게 되면(전원을 켬, 무전류, 시간 초과, 측정 실패,
+//  모터 시간 변경) 스스로 다시 찾고, 안 되면 FIND_RETRY_MS마다 다시 해 본다.
+// ============================================================
+void Window::tickFind(uint32_t now) {
+    if (!_findAllowed || _findHold || _pendingValid) return;
+    if (_state != WinState::IDLE && _state != WinState::LIMIT) return;
+    if (_posState != PosState::UNKNOWN) {
+        if (!_findResume) return;
+        // 내려와서 위치는 알았고 되돌아가다 끊긴 것: 가던 곳으로 마저 간다
+        _findResume = false;
+        if (!_findDone) return;
+        _finding = true;
+        _goalSource = JobSource::ENCODER;
+        _goal = Goal::TARGET;
+        _target = _findTarget;
+        beginGoal(now);
+        return;
+    }
+    if (!hasMotorTimes() || !configured()) return;
+    if (_findWait && (int32_t)(now - _findNextMs) < 0) return;
+    _findWait = false;
+    if (!_findResume) { _findRun = 0; _findDone = false; }
+    _findResume = false;
+    _finding = true;
+    _goalSource = JobSource::ENCODER;
+    _goal = Goal::TARGET;
+    _target = _findDone ? _findTarget : _s.homeTime;
+    startHoming(now);
+    // 처음부터 센서가 ON이면 센서 지점 아래: 홈으로. 내려오다 끊긴 것이면 내려온 만큼이 있다
+    if (!_findDone && _hPhase == HomePhase::EXTRA_DOWN) {
+        if (_findRun > 0) findAt(sensorPoint(), 0);
+        else { _findTarget = _s.homeTime; _findDone = true; }
+    }
+}
+
+void Window::findAt(cs_t base, cs_t run) {
+    cs_t pos = base + (cs_t)((int64_t)(_findRun + run) * _s.upTime / _s.downTime);   // 하강 시간을 상승 기준 위치로
+    if (pos > limitPos()) pos = limitPos();
+    if (pos < _s.homeTime) pos = _s.homeTime;
+    _findTarget = pos;
+    _target = pos;
+    _findDone = true;
+}
+
 void Window::beginGoal(uint32_t now) {
     switch (_goal) {
     case Goal::NONE:
@@ -365,8 +436,9 @@ void Window::applyPending(uint32_t now) {
 
     if (_state == WinState::FAULT || _state == WinState::ESTOP || _state == WinState::CALIBRATING) return;
 
+    if (j.type == JobType::CALIBRATE && _state != WinState::IDLE && _state != WinState::LIMIT) return;
+    forgetFind();                 // 새 목표가 위치 찾기를 대신한다 (모르면 원점부터 잡고 그 목표로 간다)
     if (j.type == JobType::CALIBRATE) {
-        if (_state != WinState::IDLE && _state != WinState::LIMIT) return;
         _cal = CalStatus();
         _cal.phase = CalPhase::DOWN_FIRST;
         _calSensor = sensorActive();
@@ -450,6 +522,7 @@ void Window::applyPending(uint32_t now) {
 
 void Window::settleIdle() {
     _resync = false;
+    _finding = false;
     bool atLimit = _posState == PosState::VALID && limitEnabled() && _pos >= limitPos();
     _state = atLimit ? WinState::LIMIT : WinState::IDLE;
 }
@@ -570,7 +643,10 @@ void Window::onNoCurrent(uint32_t now, SensorState sensor) {
     // 전류가 한 번도 흐르지 않았으면 모터가 돌지 않은 것: 쌓인 위치를 시작 자리로 되돌린다
     // 하한도 전류 없이 짐작한 것이면(모터 플러그 빠짐, 24V 없음) 위치를 믿을 수 없다: 모름으로
     if (_posState == PosState::VALID) _pos = _driveStartPos;
-    warnStop(Cause::NO_CURRENT, now, _bottomGuess);
+    // 위치를 찾다 되돌아가지 못함: 내려올 때 전류가 흘렀으면 계산한 위치를 두었다가 다음에 그리로 간다
+    bool keepFind = _finding && _findDone && !_bottomGuess;
+    warnStop(Cause::NO_CURRENT, now, _bottomGuess || _finding);
+    _findResume = keepFind;
     _bottomGuess = false;          // 경고만. 위치는 그대로, 다음 이동을 받는다
 }
 
@@ -617,6 +693,10 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
         return;
     }
 
+    // 위치 찾기: 하한까지 내려온 시간으로 있던 위치를 안다 (끊김을 확인한 50ms는 뺀다)
+    if (_finding && !_findDone && d < 0 && _state == WinState::HOMING)
+        findAt(0, _mon.everFlowed() ? runCs() - _mon.lowRun() : 0);
+
     cut(now);
     if (d < 0) {
         // 하한에서 전류가 끊김: 닫힘
@@ -636,6 +716,7 @@ void Window::onCurrentStopped(uint32_t now, SensorState sensor) {
         }
         if (_state == WinState::HOMING) {
             if (_goal != Goal::TARGET) { settleIdle(); return; }
+            if (_finding && _target <= 0) { _goal = Goal::NONE; settleIdle(); return; }   // home이 bottom이고 닫혀 있었음
             if (sensorActive()) {
                 _hPhase = HomePhase::UP;
                 goReverseWait(WinState::HOMING, +1, now);
@@ -690,6 +771,9 @@ void Window::warnStop(Cause c, uint32_t now, bool forgetPos) {
     _goal = Goal::NONE;
     _pendingValid = false;
     settleIdle();
+    _findResume = false;
+    _findWait = true;                  // 바로 되풀이하지 않고 조금 뒤 다시 찾는다
+    _findNextMs = now + FIND_RETRY_MS;
     pushEvent(c);
 }
 
@@ -726,6 +810,7 @@ void Window::raiseFault(Cause c, uint32_t now) {
     // 해제 후 바로 다시 고장 나면 위치를 "모름"으로 돌린다
     if (_everCleared && now - _clearMs < REFAULT_WINDOW_MS) _posState = PosState::UNKNOWN;
     _resync = false;
+    forgetFind();
     _state = WinState::FAULT;
     _fault = c;
     _fPhase = FaultPhase::HOLD;
@@ -759,6 +844,7 @@ void Window::tickHoming(const WindowInputs& in) {
     switch (_hPhase) {
     case HomePhase::DOWN_TO_SENSOR:
         if (!_waitRelay && _dir < 0 && in.sensor == SensorState::PRESENT) {
+            if (_finding && !_findDone) findAt(sensorPoint(), runCs());
             _hPhase = HomePhase::EXTRA_DOWN;
             _phaseMs = now;
         }
@@ -808,6 +894,7 @@ void Window::tickMoving(const WindowInputs& in) {
         if (hit) {
             cut(now);
             _goal = Goal::NONE;
+            _finding = false;
             _state = WinState::LIMIT;
             return;
         }

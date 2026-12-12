@@ -247,7 +247,7 @@ uint8_t TempRegulator::makeJobs(float uT, bool closeHard, const WinView v[2], Jo
     uint8_t n = 0;
     for (uint8_t i = 0; i < 2; i++) {
         const WinView& w = v[i];
-        if (!w.eligible || w.posState == PosState::UNKNOWN) continue;
+        if (!w.eligible) continue;          // 위치를 모르는 창도 넣는다: 창이 원점부터 잡고 목표로 간다 (2026-12-12)
         Job j = {};
         j.source = JobSource::TEMP_CONTROL;
         j.window = i;

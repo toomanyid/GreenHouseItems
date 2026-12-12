@@ -49,6 +49,7 @@ static void test_format_values() {
     Fmt::buildDate(b, "Oct  9 2026", "19:47:12"); CHECK(eq(b, "2026-10-09 19:47"));
     Fmt::splashTop(b, "WIN CTRL", 0, 9); CHECK(eq(b, "WIN CTRL   00.09"));
     Fmt::splashTop(b, "WIN CTRL", 0, 90); CHECK(eq(b, "WIN CTRL   00.90"));
+    Fmt::splashTop(b, "WIN CTRL", 1, 1);  CHECK(eq(b, "WIN CTRL   01.01"));
 
     // 위치는 백분율로만 (스펙 3절): 0.0 CLOSE(bottom), 1.0 = home, 99.9 = top
     CHECK(Fmt::winPct(idleWin(PosState::VALID, 2000, 15000, 2000)) == 10);
@@ -338,7 +339,7 @@ static void test_dispatcher_estop_and_relay() {
     s.estopMv = 24000;
     s.run(50);
     s.d.fillStatus(status);
-    CHECK(!status.estop && status.win[1].state == WinState::IDLE);   // 풀어도 스스로 움직이지 않음
+    CHECK(!status.estop && status.win[1].state == WinState::IDLE);   // 위치 찾기를 허락하기 전(모드를 모름)에는 그대로
     s.run(2000);
     s.d.fillStatus(status);
     CHECK(status.win[1].state == WinState::IDLE);
@@ -1000,7 +1001,129 @@ static void test_format_screens() {
     CHECK(Fmt::manualMark(w, false) == '?');
 }
 
+// 켠 뒤 위치 찾기와 온도제어 (2026-12-12): 12/12 13:36에 재부팅 뒤 64분 동안 창이 멈춰 있던 일
+static Settings fieldSettings() {
+    Settings st = baseSettings();
+    st.relayUse = false;
+    for (int i = 0; i < 2; i++) st.win[i].homeSensAuto = false;
+    st.temp.setT = 250;
+    return st;
+}
+static void test_dispatcher_find_at_boot() {
+    DSim s;
+    s.clockS = Clock::toSeconds({ 2026, 12, 12, 12, 0, 0 });
+    s.tempUa = 12960;                                         // 28.0도, 목표 25도
+    s.p[0].u = 10000; s.p[1].u = 9000;
+    s.d.begin(Model::W50, fieldSettings(), 0);
+    s.run(5000);
+    CHECK(s.out.dir[0] == 0 && s.p[0].u == 10000);            // 모드와 고장 기록을 받기 전에는 기다림
+    Alert aut = { AlertType::MODE_AUTO, 0xFF, Cause::NONE };
+    s.d.alert(aut, s.now);
+    s.run(3000);
+    CHECK(s.out.dir[0] < 0 && s.out.dir[1] < 0);
+    while ((s.d.window(0).finding() || s.d.window(1).finding()) && s.now < 400000) s.step();
+    CHECK(s.now < 230000);
+    CHECK_NEAR(s.p[0].u, 10000, 60);                          // 내려갔다가 있던 자리로
+    CHECK_NEAR(s.p[1].u, 9000, 60);
+    double u = s.p[0].u;
+    s.run(180000);                                            // 더우므로 온도제어가 더 연다
+    CHECK(s.p[0].u > u + 300);
+
+    // 수동이어도 찾고, 온도제어는 하지 않는다
+    DSim m;
+    m.tempUa = 12960;
+    m.p[0].u = 10000;
+    m.d.begin(Model::W50, fieldSettings(), 0);
+    Alert man = { AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
+    m.d.alert(man, 0);
+    m.run(400000);
+    CHECK_NEAR(m.p[0].u, 10000, 60);
+    CHECK_NEAR(m.p[1].u, 850, 20);                            // 닫혀 있던 창은 home으로
+
+    // 미확인 과전류로 시작한 창은 찾지 않고, 다른 창은 찾는다
+    DSim f;
+    f.p[0].u = f.p[1].u = 5000;
+    f.d.begin(Model::W50, fieldSettings(), 0);
+    Alert rf = { AlertType::RESTORE_FAULT, 0, Cause::OVERLOAD };
+    f.d.alert(rf, 0);
+    f.d.alert(man, 0);
+    f.run(10000);
+    CHECK(f.p[0].u == 5000 && f.p[1].u < 5000);
+
+    // 메뉴에서는 기다리고, 나가면 찾는다
+    DSim n;
+    n.p[0].u = 5000;
+    n.d.begin(Model::W50, fieldSettings(), 0);
+    Alert in = { AlertType::MENU_ENTER, 0xFF, Cause::NONE }, ex = { AlertType::MENU_EXIT, 0xFF, Cause::NONE };
+    n.d.alert(in, 0);
+    n.d.alert(man, 0);
+    n.run(10000);
+    CHECK(n.p[0].u == 5000);
+    n.d.alert(ex, n.now);
+    n.run(5000);
+    CHECK(n.p[0].u < 5000);
+}
+
+// 비상정지로 켜짐: 눌린 동안은 멈추고, 풀면 스스로 찾는다
+static void test_dispatcher_find_after_estop() {
+    DSim s;
+    s.estopMv = 0;
+    s.p[0].u = 6000;
+    s.d.begin(Model::W50, fieldSettings(), 0);
+    Alert man = { AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
+    s.d.alert(man, 0);
+    s.run(30000);
+    CHECK(s.p[0].u == 6000 && s.out.dir[0] == 0);
+    s.estopMv = 24000;
+    s.run(5000);
+    CHECK(s.out.dir[0] < 0);
+    s.run(200000);
+    CHECK_NEAR(s.p[0].u, 6000, 60);
+}
+
+// 온도 센서가 끊기면 온도제어가 움직이던 창을 그 자리에 세우고 경고. 돌아오면 다시 조절. 켤 때 없던 센서도
+static void test_dispatcher_temp_lost_stops() {
+    DSim s;
+    s.clockS = Clock::toSeconds({ 2026, 12, 12, 12, 0, 0 });
+    s.tempUa = 14000;                                         // 31도
+    s.d.begin(Model::W50, fieldSettings(), 0);
+    Alert aut = { AlertType::MODE_AUTO, 0xFF, Cause::NONE };
+    s.d.alert(aut, 0);
+    Status st;
+    bool moving = false;
+    for (int k = 0; k < 60000 && !moving; k++) {
+        s.step();
+        s.d.fillStatus(st);
+        moving = s.out.dir[0] > 0 && st.win[0].posState == PosState::VALID && !s.d.window(0).finding();
+    }
+    CHECK(moving);
+    s.tempUa = 0;
+    s.run(1200);
+    CHECK(s.out.dir[0] == 0);
+    double u = s.p[0].u;
+    s.run(300000);
+    CHECK(s.p[0].u == u);
+    s.d.fillStatus(st);
+    CHECK(!st.temp.valid && st.events[(st.eventCount - 1) % EVENT_RING_SIZE].cause == Cause::TEMP_LOST);
+    s.tempUa = 14000;
+    s.run(150000);
+    CHECK(s.p[0].u > u);
+
+    DSim n;
+    n.d.begin(Model::W50, fieldSettings(), 0);
+    n.run(5000);
+    n.d.fillStatus(st);
+    CHECK(!st.temp.found && st.eventCount == 1 && st.events[0].cause == Cause::TEMP_LOST);
+    n.tempUa = 12000;
+    n.run(1500);
+    n.d.fillStatus(st);
+    CHECK(st.temp.found && st.temp.valid && st.temp.temp == 250);
+}
+
 int main() {
+    RUN(test_dispatcher_find_at_boot);
+    RUN(test_dispatcher_find_after_estop);
+    RUN(test_dispatcher_temp_lost_stops);
     RUN(test_zigzag);
     RUN(test_status_led);
     RUN(test_clock);

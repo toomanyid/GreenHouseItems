@@ -1170,7 +1170,244 @@ static void test_sensor_stuck_on_homing_continues() {
     CHECK_NEAR(sim.w.pos(), 8000, 3);
 }
 
+// ------------------------------------------------------------
+//  위치 찾기 (2026-12-12): 켜지면 스스로 내려가 있던 위치를 알아내고 되돌아간다
+// ------------------------------------------------------------
+// 현장 1번 창과 비슷하게: 상승 167초, 하강 150초(더 빠름), home 35초, 원점 센서 없음
+static WindowSettings findSettings() {
+    WindowSettings s;
+    SettingsRules::defaultsWindow(s);
+    s.upTime = 16700; s.downTime = 15000; s.homeTime = 3500;
+    s.homeSensAuto = false;
+    s.iMaxUp = 3250; s.iMaxDn = 3250;
+    return s;
+}
+static void findPlant(Sim& sim, double u) {
+    sim.p.top = 16700; sim.p.downSpeed = 167.0 / 150.0; sim.p.sensorAt = -1; sim.p.u = u;
+}
+// 일이 끝날 때까지: 쉬는 상태이면서 찾는 중이 아님
+static void runFind(Sim& sim, uint32_t limitMs) {
+    sim.run(50);
+    sim.runUntilIdle(limitMs);
+}
+
+static void test_find_returns_to_place() {
+    const double at[] = { 3600, 5000, 10232, 16000 };
+    for (double u : at) {
+        Sim sim;
+        findPlant(sim, u);
+        sim.begin(findSettings());
+        sim.run(3000);
+        CHECK(sim.w.state() == WinState::IDLE);               // 허락 전에는 움직이지 않음
+        sim.w.allowFind(true);
+        sim.run(5000);
+        CHECK(sim.w.finding() && sim.out.dir < 0);
+        runFind(sim, 400000);
+        CHECK(sim.w.posState() == PosState::VALID && !sim.w.finding());
+        CHECK_NEAR(sim.p.u, u, 40);                             // 있던 자리로 (0.4초 안)
+        CHECK_NEAR(sim.w.pos(), sim.p.u, 10);
+        sim.run(120000);
+        CHECK(sim.w.state() == WinState::IDLE && sim.out.dir == 0);   // 한 번만
+        CHECK(!sim.popped(Cause::NO_CURRENT));
+    }
+}
+
+static void test_find_below_home_goes_home() {
+    const double at[] = { 0, 1500, 3400 };
+    for (double u : at) {
+        Sim sim;
+        findPlant(sim, u);
+        sim.begin(findSettings());
+        sim.w.allowFind(true);
+        runFind(sim, 200000);
+        CHECK(sim.w.posState() == PosState::VALID);
+        CHECK_NEAR(sim.p.u, 3500, 20);
+    }
+    // home이 bottom이고 닫혀 있었으면 그대로 닫힘
+    Sim z;
+    findPlant(z, 0);
+    WindowSettings s = findSettings();
+    s.homeTime = 0;
+    z.begin(s);
+    z.w.allowFind(true);
+    runFind(z, 20000);
+    CHECK(z.w.posState() == PosState::CLOSED && z.p.u == 0);
+    // 상한 리밋보다 위에 있었으면 리밋까지만
+    Sim l;
+    findPlant(l, 16000);
+    s = findSettings();
+    s.limitPct = 500;
+    l.begin(s);
+    l.w.allowFind(true);
+    runFind(l, 400000);
+    CHECK_NEAR(l.p.u, l.w.limitPos(), 20);
+    CHECK(!l.w.finding());
+}
+
+static void test_find_needs_motor_times() {
+    Sim sim;
+    findPlant(sim, 5000);
+    WindowSettings s = findSettings();
+    s.upTime = s.downTime = s.homeTime = CS_EMPTY;              // 설정이 빈 창은 스스로 움직이지 않는다
+    sim.begin(s);
+    sim.w.allowFind(true);
+    sim.run(60000);
+    CHECK(sim.w.state() == WinState::IDLE && sim.p.u == 5000);
+}
+
+static void test_find_with_sensor() {
+    const double at[] = { 9000, 300 };                        // 센서 지점 위, 아래
+    for (double u : at) {
+        Sim sim;
+        sim.p.u = u;
+        sim.begin(baseSettings());
+        sim.run(500);
+        sim.w.allowFind(true);
+        runFind(sim, 400000);
+        CHECK(sim.w.posState() == PosState::VALID);
+        CHECK_NEAR(sim.p.u, u > 1000 ? u : 850, 40);
+    }
+}
+
+static void test_find_estop_resumes() {
+    // 내려오다 비상정지: 멈추고, 풀면 이어서 찾아 처음 자리로
+    Sim sim;
+    findPlant(sim, 10000);
+    sim.begin(findSettings());
+    sim.w.allowFind(true);
+    sim.run(40000);
+    CHECK(sim.out.dir < 0);
+    sim.w.setEstop(true, sim.now);
+    double u = sim.p.u;
+    sim.run(5000);
+    CHECK(sim.w.state() == WinState::ESTOP && sim.p.u == u);
+    sim.w.setEstop(false, sim.now);
+    runFind(sim, 400000);
+    CHECK_NEAR(sim.p.u, 10000, 60);
+    // 되돌아가다 비상정지: 풀면 마저 올라간다
+    Sim b;
+    findPlant(b, 10000);
+    b.begin(findSettings());
+    b.w.allowFind(true);
+    while (b.out.dir <= 0 && b.now < 300000) b.step();
+    b.run(20000);
+    b.w.setEstop(true, b.now);
+    b.run(1000);
+    u = b.p.u;
+    CHECK(u > 500 && u < 9000);
+    b.w.setEstop(false, b.now);
+    b.run(3000);
+    CHECK(b.out.dir > 0);                                     // 다시 내려가지 않음
+    runFind(b, 400000);
+    CHECK_NEAR(b.p.u, 10000, 60);
+}
+
+static void test_find_retries_without_current() {
+    // 모터 전원이 없음: 경고하고 FIND_RETRY_MS마다 다시. 전원이 돌아오면 있던 자리로
+    Sim sim;
+    findPlant(sim, 8000);
+    sim.p.connected = false;
+    sim.begin(findSettings());
+    sim.w.allowFind(true);
+    sim.run(20000);
+    CHECK(sim.popped(Cause::NO_CURRENT));
+    CHECK(sim.w.posState() == PosState::UNKNOWN && sim.w.state() == WinState::IDLE);
+    sim.run(FIND_RETRY_MS);
+    CHECK(sim.popped(Cause::NO_CURRENT));                     // 또 해 봄
+    CHECK(sim.w.state() != WinState::FAULT);
+    sim.p.connected = true;
+    sim.run(FIND_RETRY_MS);
+    runFind(sim, 400000);
+    CHECK(sim.w.posState() == PosState::VALID);
+    CHECK_NEAR(sim.p.u, 8000, 40);
+    // 내려온 뒤 올라가지 못함: 다음에 처음 자리로
+    Sim b;
+    findPlant(b, 8000);
+    b.begin(findSettings());
+    b.w.allowFind(true);
+    while (b.p.u > 0 && b.now < 300000) b.step();
+    b.p.connected = false;
+    b.run(20000);
+    CHECK(b.popped(Cause::NO_CURRENT) && b.w.posState() == PosState::UNKNOWN);
+    b.p.connected = true;
+    b.run(FIND_RETRY_MS);
+    runFind(b, 400000);
+    CHECK_NEAR(b.p.u, 8000, 40);
+}
+
+static void test_find_overload_stops() {
+    Sim sim;
+    findPlant(sim, 8000);
+    sim.begin(findSettings());
+    sim.w.allowFind(true);
+    sim.run(20000);
+    sim.p.loadMa = 6000;
+    CHECK(sim.runUntil(WinState::FAULT, 3000));
+    CHECK(sim.popped(Cause::OVERLOAD));
+    sim.p.loadMa = 2000;
+    sim.run(FIND_RETRY_MS * 3);
+    CHECK(sim.w.state() == WinState::FAULT && sim.out.dir == 0);   // 과전류는 확인할 때까지 멈춤
+    sim.w.clearFault(sim.now);
+    runFind(sim, 400000);
+    CHECK(sim.w.posState() == PosState::VALID);                    // 확인하면 다시 찾음
+}
+
+static void test_find_user_stop_and_job() {
+    // 사용자가 세우면 스스로 다시 시작하지 않고, 새 목표는 받는다
+    Sim sim;
+    findPlant(sim, 8000);
+    sim.begin(findSettings());
+    sim.w.allowFind(true);
+    sim.run(10000);
+    sim.w.stop(sim.now);
+    double u = sim.p.u;
+    sim.run(FIND_RETRY_MS * 2);
+    CHECK(sim.w.state() == WinState::IDLE && sim.p.u == u);
+    sim.move(6000);
+    sim.run(100);
+    CHECK(!sim.w.finding());
+    runFind(sim, 400000);
+    CHECK_NEAR(sim.p.u, 6000, 20);
+    // 찾는 중에 넣은 목표가 이긴다
+    Sim b;
+    findPlant(b, 8000);
+    b.begin(findSettings());
+    b.w.allowFind(true);
+    b.run(10000);
+    b.move(5000);
+    runFind(b, 400000);
+    CHECK_NEAR(b.p.u, 5000, 20);
+}
+
+static void test_stop_temp_only() {
+    Sim sim;
+    findPlant(sim, 0);
+    sim.begin(findSettings());
+    sim.move(6000, JobSource::TEMP_CONTROL);
+    runFind(sim, 200000);
+    sim.move(12000, JobSource::TEMP_CONTROL);
+    sim.run(10000);
+    sim.w.stopTemp(sim.now);
+    double u = sim.p.u;
+    sim.run(5000);
+    CHECK(sim.w.state() == WinState::IDLE && sim.p.u == u && u > 6500 && u < 11000);
+    sim.move(12000);                                          // 사람이 넣은 이동은 세우지 않는다
+    sim.run(5000);
+    sim.w.stopTemp(sim.now);
+    runFind(sim, 200000);
+    CHECK_NEAR(sim.p.u, 12000, 20);
+}
+
 int main() {
+    RUN(test_find_returns_to_place);
+    RUN(test_find_below_home_goes_home);
+    RUN(test_find_needs_motor_times);
+    RUN(test_find_with_sensor);
+    RUN(test_find_estop_resumes);
+    RUN(test_find_retries_without_current);
+    RUN(test_find_overload_stops);
+    RUN(test_find_user_stop_and_job);
+    RUN(test_stop_temp_only);
     RUN(test_settings_basics);
     RUN(test_defaults_50w);
     RUN(test_defaults_300w);

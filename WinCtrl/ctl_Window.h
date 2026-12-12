@@ -43,6 +43,12 @@ public:
     void restoreFault(Cause c);                // 전원 켤 때 미확인 고장으로 시작
     void recheckSensor();                      // 원점 센서 에러 확인: 센서 판단을 처음으로 돌림
     void setEstop(bool on, uint32_t now);
+    void stopTemp(uint32_t now);               // 온도 센서 끊김: 온도제어가 움직이던 것만 그 자리에 세움
+
+    // 위치 찾기 (2026-12-12 사용자 결정). 허락된 동안, 저장된 모터 시간이 있는 창이 위치를 모르면
+    // 스스로 내려가며 잰 시간으로 있던 위치를 알아내고, home보다 위였으면 그 위치로, 아니면 home으로 간다
+    void allowFind(bool on) { _findAllowed = on; }
+    bool finding() const { return _finding && isMovingState(_state); }
 
     WindowOutputs tick(const WindowInputs& in);
 
@@ -77,6 +83,10 @@ private:
     void goReverseWait(WinState resume, int8_t dir, uint32_t now);
     void startHoming(uint32_t now);
     bool needHoming() const;
+    void tickFind(uint32_t now);
+    void findAt(cs_t base, cs_t run);          // base까지 내려오는 데 run이 걸렸음: 있던 위치를 계산해 목표로
+    void forgetFind() { _finding = false; _findResume = false; _findHold = false; _findWait = false; }
+    bool hasMotorTimes() const { return _raw.upTime > 0 && _raw.downTime > 0; }
     void applyPending(uint32_t now);
     void settleIdle();
 
@@ -163,6 +173,17 @@ private:
     HomePhase _hPhase = HomePhase::DOWN_TO_SENSOR;
     uint32_t  _phaseMs = 0;
     bool      _passedThisTick = false;
+
+    // 위치 찾기
+    bool      _findAllowed = false;
+    bool      _finding = false;         // 지금 구동이 위치 찾기(내려가기와 되돌아가기)
+    bool      _findDone = false;        // 있던 위치를 계산했음 (_findTarget)
+    bool      _findResume = false;      // 비상정지 등으로 끊김: 이어서 할 것 (_findRun, _findTarget을 그대로 씀)
+    bool      _findHold = false;        // 사용자가 찾는 중에 세움: 다음 이동 잡이나 비상정지 해제까지 스스로 하지 않음
+    bool      _findWait = false;        // 안 돼서 _findNextMs까지 기다림
+    uint32_t  _findNextMs = 0;
+    cs_t      _findRun = 0;             // 끊기기 전까지 내려온 시간 (하강 시간 기준)
+    cs_t      _findTarget = 0;
 
     // 고장
     Cause      _fault = Cause::NONE;

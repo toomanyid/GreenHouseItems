@@ -53,10 +53,10 @@ void VarTemp::startVent(bool pm, uint32_t now, bool tempValid, int16_t temp, con
     uint8_t n = 0;
     for (uint8_t i = 0; i < 2; i++) {
         const WinView& w = v[i];
-        if (!w.eligible || w.posState == PosState::UNKNOWN) continue;
+        if (!w.eligible) continue;          // 위치를 모르는 창은 원점부터 잡고 그만큼 연다 (2026-12-12)
         cs_t t = w.home + open;
         if (t > w.limit) t = w.limit;
-        cs_t cur = w.posState == PosState::CLOSED ? 0 : w.pos;
+        cs_t cur = w.posState == PosState::VALID ? w.pos : 0;
         if (cur >= t - OPEN_TOL_CS) continue;            // 이미 그만큼 이상 열림
         Job j = {};
         j.type = JobType::MOVE;
@@ -79,7 +79,7 @@ void VarTemp::endVent(const WinView v[2], Out& o) {
     uint8_t n = 0;
     for (uint8_t i = 0; i < 2; i++) {
         const WinView& w = v[i];
-        if (!w.eligible || w.posState == PosState::UNKNOWN || w.posState == PosState::CLOSED) continue;
+        if (!w.eligible || w.posState == PosState::CLOSED) continue;
         Job j = {};
         j.type = JobType::CLOSE;
         j.source = JobSource::TEMP_CONTROL;

@@ -27,6 +27,8 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
     _tempSum = 0;
     _tempN = 0;
     _relayRestart = false;
+    _modeKnown = false;
+    _wasFinding = false;
 }
 
 void Dispatcher::pushEvent(uint8_t window, Cause c) {
@@ -49,6 +51,9 @@ void Dispatcher::bootStep(const ControlInputs& in) {
         _tempFound = _s.temp.sensorAuto && avg >= TEMP_PRESENT_UA;
         _tempValid = _tempFound;
         _bootDone = true;
+        // 쓰기로 한 센서가 없음: 경고한다. 나중에 들어오면 step()이 다시 쓴다 (2026-12-12)
+        if (_s.temp.sensorAuto && !_tempFound) pushEvent(0, Cause::TEMP_LOST);
+        _tempBadSince = in.now;
     }
 }
 
@@ -92,6 +97,7 @@ void Dispatcher::alert(const Alert& a, uint32_t now) {
         _var = true;
         break;
     }
+    if (a.type == AlertType::MODE_MANUAL || a.type == AlertType::MODE_AUTO || a.type == AlertType::MODE_VAR) _modeKnown = true;
     if (!_var) { _vt.reset(); _varOn = false; }   // 변온관리에서 나가면 하던 환기는 버린다 (창은 그대로)
 }
 
@@ -146,7 +152,12 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
 
     // 비상정지: 버튼 뒤 전압이 없음
     bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, ESTOP_DEBOUNCE_MS);
-    for (uint8_t i = 0; i < 2; i++) _w[i].setEstop(pressed, now);
+    bool wasEstop = _w[0].state() == WinState::ESTOP || _w[1].state() == WinState::ESTOP;
+    for (uint8_t i = 0; i < 2; i++) {
+        _w[i].setEstop(pressed, now);
+        _w[i].allowFind(_bootDone && _modeKnown && !_menu);    // 메뉴에서는 측정을 할 수 있게 기다린다
+    }
+    if (wasEstop && !pressed) _temp.decideNow();               // 풀면 1분을 기다리지 않고 판단
 
     // 창 2개의 상태 흐름. MC가 없으면 MC를 기다리지 않고 바로 구동한다
     bool ready = !_s.relayUse || _relay.ready();
@@ -185,7 +196,12 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         while (_w[i].popEvent(c)) pushEvent((uint8_t)(i + 1), c);
     }
 
-    // 온도 센서
+    // 온도 센서. 켤 때 없던 센서도 정상 전류가 이어지면 그때부터 쓴다
+    if (_bootDone && !_tempFound && _s.temp.sensorAuto) {
+        bool ok = in.tempUa >= TEMP_PRESENT_UA && in.tempUa <= TEMP_OVER_UA;
+        if (!ok) _tempBadSince = now;
+        else if (now - _tempBadSince >= TEMP_LOSS_MS) { _tempFound = true; _tempBadPending = false; }
+    }
     if (_bootDone && _tempFound) {
         bool lost = in.tempUa < TEMP_PRESENT_UA;
         bool over = in.tempUa > TEMP_OVER_UA;
@@ -193,6 +209,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             if (!_tempBadPending) { _tempBadPending = true; _tempBadSince = now; }
             if (_tempValid && now - _tempBadSince >= TEMP_LOSS_MS) {
                 _tempValid = false;
+                for (uint8_t i = 0; i < 2; i++) _w[i].stopTemp(now);   // 그 자리에 멈춤 (2026-12-12 사용자 결정)
                 pushEvent(0, over ? Cause::TEMP_BAD : Cause::TEMP_LOST);
             }
         } else {
@@ -228,12 +245,18 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             vv[i].home = v[i].home;
             vv[i].limit = v[i].limit;
         }
+        // 위치를 찾고 되돌아가는 동안은 판단과 환기를 시작하지 않고, 끝나면 바로 판단한다 (2026-12-12)
+        bool finding = false;
+        for (uint8_t i = 0; i < 2; i++) if (_s.win[i].link && _w[i].finding()) finding = true;
+        if (_wasFinding && !finding) _temp.decideNow();
+        _wasFinding = finding;
         // 변온관리: 단계에 따라 목표를 정하고, 환기는 직접 창을 연다. 시계가 없으면 자동처럼 설정 온도로
         _varOn = _var && in.clockS;
         bool pauseVar = false;
         if (_varOn) {
-            _vo = _vt.tick(now, in.clockS, _tempValid, _tempValue, _menu, _s.vt, vv);
-            for (uint8_t k = 0; k < _vo.nJobs; k++) _w[_vo.jobs[k].window].submit(_vo.jobs[k]);
+            _vo = _vt.tick(now, in.clockS, _tempValid, _tempValue, _menu || finding, _s.vt, vv);
+            // 온도를 모르면 환기를 닫는 잡도 넣지 않는다: 그 자리에 둔다
+            for (uint8_t k = 0; _tempValid && k < _vo.nJobs; k++) _w[_vo.jobs[k].window].submit(_vo.jobs[k]);
             pauseVar = _vo.pauseReg;
         }
         int16_t want = _varOn ? _vo.setT : _s.temp.setT;
@@ -243,7 +266,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             _temp.decideNow();                     // 목표가 바뀌면 바로 판단
         }
         Job jobs[2];
-        uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual || pauseVar, v, jobs);
+        uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual || pauseVar || finding, v, jobs);
         for (uint8_t k = 0; k < n; k++) _w[jobs[k].window].submit(jobs[k]);
     }
     return out;

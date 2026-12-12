@@ -79,6 +79,8 @@ private:
     uint32_t    _tempBadSince = 0;
     bool        _tempBadPending = false;
     bool        _menu = false;
+    bool        _modeKnown = false;  // 화면 태스크가 모드를 알려 줌 (그 전에 미확인 고장을 넘긴다): 위치 찾기를 시작해도 됨
+    bool        _wasFinding = false; // 온도제어를 하는 창이 위치를 찾는 중이었음
     bool        _manual = false;     // 위치 항목을 고름 (온도제어 멈춤)
     bool        _var = false;        // 변온관리 모드 (시계가 없으면 자동처럼 설정 온도로)
     VarTemp     _vt;
