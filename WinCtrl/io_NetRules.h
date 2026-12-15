@@ -10,6 +10,9 @@
 //  - 시리얼 명령을 텔레그램에서도 (2026-12-05 사용자 결정): /time, /raw, /err, /wifi, /tg를 화면 태스크에 맡긴다.
 //    d1 d2 d3는 시리얼 전용. 연결 설정은 보기만 (/wifi, /tg 뒤에 값을 붙이거나 /wps는 시리얼과 메뉴에서만):
 //    원격에서 바꾸다 연결이 끊기면 되돌릴 수 없다
+//  - 설정 보기·바꾸기 /set, 모드 /mode (2026-12-15 사용자 결정). 바꿀 수 있는 항목은 화면 태스크가 정한다
+//    (온도, 변온관리, 소리만. 창과 구성은 보기만)
+//  - 모든 명령 뒤 '?'는 쓰는 법 (/?, /set ?, /set day ?, /log ? ...). 연결 설정 명령도 '?'는 보기라 받는다
 // ============================================================
 namespace NetRules {
     enum class TgAct : uint8_t { IGNORE, TELL_ID, HELP, STATUS, OTA, BAD_FILE, TOO_BIG, COMMAND, SERIAL_ONLY };
@@ -34,6 +37,10 @@ namespace NetRules {
     bool parseUpdate(const char* body, TgMsg& m);
     // getFile 응답의 file_path
     bool parseFilePath(const char* body, char* out, size_t n);
+    // /set 값 읽기 (2026-12-15). 앞뒤 빈칸 없이 전체가 맞아야 true
+    bool parseTenths(const char* s, int32_t& v);     // "20" "20.5" "-1.5" → 0.1 단위 (소수 한 자리까지)
+    bool parseInt(const char* s, int32_t& v);        // "30" "-5"
+    bool parseOnOff(const char* s, int32_t& v);      // on/off, 1/0, 켬/끔 → 1/0
     // URL에 넣을 글 (UTF-8 그대로 %XX로). 넘치면 잘라 넣고 false
     bool urlEncode(const char* in, char* out, size_t n);
 }

@@ -16,6 +16,7 @@
 #include "io_Debug.h"
 #include "app_TempRegulator.h"
 #include "io_Net.h"
+#include "io_NetRules.h"
 #include "dev_Rtc.h"
 #include "Clock.h"
 #include "io_Out.h"
@@ -148,6 +149,61 @@ enum class Level : uint8_t {
 
 enum class ListKind : uint8_t { WIN, TEMP, SOUND, HW, CLOCK, VAR };
 
+// 텔레그램·시리얼 /set 항목 (2026-12-15 사용자 결정). 메뉴의 같은 항목(목록, 번호)을 그대로 쓴다.
+// 바꿀 수 있는 것은 온도, 변온관리, 소리뿐. 창 설정과 구성(HARDWARE)은 보기만: 멀리서 잘못 넣으면
+// 창이 리밋까지 못 가거나 과부하를 놓칠 수 있고 현장에서만 고칠 수 있다
+struct SetKey {
+    const char* key;
+    ListKind    list;
+    uint8_t     idx;
+    bool        remote;      // 명령으로 바꿀 수 있음
+    const char* name;        // 목록에 보일 짧은 이름
+    const char* desc;        // /set 키 ? 에 보일 설명
+};
+const SetKey SET_KEYS[] = {
+    { "set",     ListKind::TEMP, T_SET,     true,  "설정 온도",        "자동 모드의 목표 온도" },
+    { "t4",      ListKind::TEMP, T_4,       true,  "4mA 온도",         "온도 센서 4mA일 때 온도 (센서 환산)" },
+    { "t20",     ListKind::TEMP, T_20,      true,  "20mA 온도",        "온도 센서 20mA일 때 온도 (센서 환산)" },
+    { "offset",  ListKind::TEMP, T_OFFSET,  true,  "온도 보정",        "읽은 온도에 더하는 값" },
+    { "rise",    ListKind::VAR,  V_RISE,    true,  "일출 +분",         "해 드는 때 = 계산한 일출 + 분. 아침(MOR) 시작" },
+    { "sunset",  ListKind::VAR,  V_SET,     true,  "일몰 -분",         "밤 시작 = 계산한 일몰 - 분" },
+    { "amvent",  ListKind::VAR,  V_AM,      true,  "오전 환기 +분",    "오전 환기 시각 = 해 드는 때 + 분" },
+    { "amearly", ListKind::VAR,  V_AMEARLY, true,  "아침 온도",        "아침 목표. 이 온도에 닿으면 오전 환기를 앞당김" },
+    { "amopen",  ListKind::VAR,  V_AMOPEN,  true,  "오전 여는 초",     "오전 환기 때 두 창을 home에서 여는 초" },
+    { "amdrop",  ListKind::VAR,  V_AMDROP,  true,  "오전 닫는 하강",   "오전 환기: 열 때보다 이만큼 떨어지면 닫음" },
+    { "amtime",  ListKind::VAR,  V_AMHOLD,  true,  "오전 여는 분",     "오전 환기: 다 연 뒤 열어 두는 분" },
+    { "day",     ListKind::VAR,  V_DAY,     true,  "낮 온도",          "낮(DAY)과 오후 환기 때 목표 온도" },
+    { "pmvent",  ListKind::VAR,  V_PM,      true,  "오후 환기 -분",    "오후 환기 시각 = 밤 시작 - 분" },
+    { "pmopen",  ListKind::VAR,  V_PMOPEN,  true,  "오후 여는 초",     "오후 환기 때 두 창을 home에서 여는 초" },
+    { "pmdrop",  ListKind::VAR,  V_PMDROP,  true,  "오후 닫는 하강",   "오후 환기: 열 때보다 이만큼 떨어지면 닫음" },
+    { "pmtime",  ListKind::VAR,  V_PMHOLD,  true,  "오후 여는 분",     "오후 환기: 다 연 뒤 열어 두는 분" },
+    { "eve",     ListKind::VAR,  V_EVE,     true,  "저녁 온도",        "저녁(EVE) 목표 온도" },
+    { "ventmin", ListKind::VAR,  V_MINT,    true,  "환기 하한",        "환기를 시작할 때 이 온도 아래면 하지 않음" },
+    { "click",   ListKind::SOUND, S_CLICK,  true,  "엔코더 소리",      "엔코더를 돌릴 때 소리" },
+    { "alarm",   ListKind::SOUND, S_ALARM,  true,  "경고음",           "에러, 경고 때 소리" },
+    { "mc",      ListKind::HW,   HW_MC,     false, "주 MC",            "주 MC 사용 (HARDWARE)" },
+    { "tsensor", ListKind::HW,   HW_TSENS,  false, "온도 센서",        "온도 센서 사용 (HARDWARE)" },
+};
+const uint8_t SET_KEY_COUNT = sizeof(SET_KEYS) / sizeof(SET_KEYS[0]);
+// 창 항목: w1.up 처럼 앞에 w1. 또는 w2. (모두 보기만)
+struct SetWinKey { const char* key; uint8_t idx; const char* name; };
+const SetWinKey SET_WIN_KEYS[] = {
+    { "up", W_UP, "상승 시간" }, { "down", W_DOWN, "하강 시간" }, { "home", W_HOMETIME, "원점 시간" },
+    { "backoff", W_BACKOFF, "되내림" }, { "limit", W_LIMIT, "상한 리밋" }, { "imaxup", W_IMAXUP, "상승 I MAX" },
+    { "imaxdn", W_IMAXDN, "하강 I MAX" }, { "maxrun", W_MAXRUN, "최대 구동" }, { "link", W_LINK, "LINK" },
+    { "drift", W_DRIFT, "하강 흘러내림" },
+};
+const uint8_t SET_WIN_KEY_COUNT = sizeof(SET_WIN_KEYS) / sizeof(SET_WIN_KEYS[0]);
+// 찾은 항목
+struct SetRef {
+    ListKind    list;
+    uint8_t     win, idx;
+    bool        remote;
+    char        key[16];
+    const char* name;
+    const char* desc;
+};
+
 // 평소 화면에서 고른 항목이 곧 모드다 (스펙 7절). VAR 변온관리, TEMP 자동(설정 온도 하나), 나머지는 수동.
 // 누른 채 돌리기로 변온관리 ↔ 자동 ↔ 수동 (2026-12-06)
 enum class Item : uint8_t { TEMP, SYNC, W1, W2, VAR };
@@ -207,6 +263,15 @@ public:
     void remoteCommand();                       // 텔레그램이 맡긴 명령을 처리해 답을 넘긴다
     void notifyError(uint8_t window, Cause c, uint32_t time);   // 새 에러를 텔레그램으로
 private:
+    // /set, /mode, 명령 뒤 '?' (2026-12-15)
+    const char* _cmdSrc = "시리얼";             // 지금 명령을 보낸 곳 (로그용)
+    bool cmdHelp(const char* w, Out& o) const;
+    bool findSetKey(const char* key, SetRef& r) const;
+    void setLine(const SetRef& r, Out& o) const;
+    void setValueText(const SetRef& r, int32_t v, char* out, size_t n) const;
+    void setHelp(const SetRef& r, Out& o) const;
+    void cmdSet(const char* arg, Out& o);
+    void cmdMode(const char* arg, Out& o, uint32_t now);
     Rtc      _rtc;
     bool     _clockOk = false;
     uint32_t _clockBase = 0, _clockMs = 0, _clockSyncMs = 0;
@@ -260,6 +325,10 @@ private:
     int32_t getField(const Settings& s, uint8_t i) const;
     void    setField(Settings& s, uint8_t i, int32_t v) const;
     void    fmtField(char* out, uint8_t i, int32_t v) const;
+    static const FieldDef& fieldOf(ListKind k, uint8_t i);
+    int32_t getFieldOf(ListKind k, uint8_t win, const Settings& s, uint8_t i) const;
+    void    setFieldOf(ListKind k, uint8_t win, Settings& s, uint8_t i, int32_t v) const;
+    void    fmtFieldOf(ListKind k, uint8_t win, char* out, uint8_t i, int32_t v) const;
     int32_t stepField(uint8_t i, int32_t v, int8_t dir, int32_t mul, bool& bumped) const;
     void    saveField(uint32_t now);
     void    message(const char* l0, const char* l1, uint32_t now, bool waitPress, Level next);
@@ -940,6 +1009,7 @@ struct SerialOut : Out {
 
 bool Ui::serialCommand(const char* line) {
     SerialOut o;
+    _cmdSrc = "시리얼";
     bool ok = command(line, o);
     if (ok) {
         // 첫 낱말만 남긴다 (와이파이 비밀번호와 봇 토큰이 뒤에 올 수 있다)
@@ -951,7 +1021,7 @@ bool Ui::serialCommand(const char* line) {
     return ok;
 }
 
-// 명령: time, log, raw, err, wifi, wps, tg. 맡았으면 true. 텔레그램에서 막을 것은 NetRules가 먼저 거른다
+// 명령: time, log, raw, err, wifi, wps, tg, set, mode, 그리고 각 명령 뒤 '?'. 맡았으면 true. 텔레그램에서 막을 것은 NetRules가 먼저 거른다
 bool Ui::command(const char* line, Out& o) {
     while (*line == ' ') line++;
     char w[8] = {};
@@ -961,6 +1031,10 @@ bool Ui::command(const char* line, Out& o) {
     while (*arg == ' ') arg++;
     uint32_t now = millis();
 
+    // 명령 뒤 '?'는 쓰는 법 (2026-12-15 사용자 결정). set은 항목별 '?'가 있어 직접 처리한다
+    if (strcmp(arg, "?") == 0 && strcmp(w, "set") != 0 && cmdHelp(w, o)) return true;
+    if (strcmp(w, "set") == 0) { cmdSet(arg, o); return true; }
+    if (strcmp(w, "mode") == 0) { cmdMode(arg, o, now); return true; }
     if (strcmp(w, "time") == 0) {
         if (*arg) {
             DateTime t;
@@ -1111,6 +1185,238 @@ bool Ui::command(const char* line, Out& o) {
     return false;
 }
 
+// ------------------------------------------------------------
+//  명령 뒤 '?', /set, /mode (2026-12-15 사용자 결정)
+// ------------------------------------------------------------
+bool Ui::cmdHelp(const char* w, Out& o) const {
+    if (strcmp(w, "status") == 0) {
+        o.println("/status - 지금 상태: 버전, 모드, 온도와 목표, 창 위치, 온도제어 개도, 해와 환기 시각");
+    } else if (strcmp(w, "time") == 0) {
+        o.println("/time - 보드 시각 보기\n/time 2026-12-15 16:00 - 시각 맞춤 (초는 0, :SS 붙여도 됨)");
+    } else if (strcmp(w, "log") == 0) {
+        o.println("/log - 동작 로그 최근 24시간\n/log 3 - 최근 3시간 (최대 8760)\n"
+                  "/log 12-12 - 그 날 하루\n/log 12-12 13 - 그 날 13시만\n/log 2026-12-12 13:30 - 그 분만\n"
+                  "길면 파일로 보냅니다.");
+    } else if (strcmp(w, "raw") == 0) {
+        o.printf("/raw - 온도제어 30초 기록 최근 1시간 CSV 파일\n/raw 24 - 최근 24시간 (최대 %lu)\n"
+                 "칸 설명은 README \"온도제어 30초 기록\".\n", (unsigned long)(Store::RAW_CAP / Store::RAW_PER_HOUR));
+    } else if (strcmp(w, "err") == 0) {
+        o.println("/err - 에러 기록 16건, 최근 것부터. * 는 확인하지 않은 것 (현장에서 엔코더를 짧게 눌러 확인)");
+    } else if (strcmp(w, "wifi") == 0) {
+        o.println("/wifi - 와이파이와 텔레그램 상태\n바꾸기는 시리얼에서만: wifi 이름 비밀번호 | wifi forget");
+    } else if (strcmp(w, "wps") == 0) {
+        o.println("wps - 공유기 WPS로 연결 (시리얼, 메뉴에서만. 2분 안에 공유기 버튼)");
+    } else if (strcmp(w, "tg") == 0) {
+        o.println("/tg - 봇 설정 보기\n바꾸기는 시리얼에서만: tg token 123456:ABC... | tg chat 123456789");
+    } else if (strcmp(w, "mode") == 0) {
+        o.println("/mode - 지금 모드\n/mode var - 변온관리\n/mode auto - 자동 (설정 온도 하나)\n"
+                  "/mode manual - 수동 (창이 스스로 움직이지 않음)");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool Ui::findSetKey(const char* key, SetRef& r) const {
+    char k[16] = {};
+    for (uint8_t i = 0; key[i] && i < sizeof(k) - 1; i++) k[i] = (char)tolower((unsigned char)key[i]);
+    if (strlen(key) >= sizeof(k)) return false;
+    if (k[0] == 'w' && (k[1] == '1' || k[1] == '2') && k[2] == '.') {
+        uint8_t w = (uint8_t)(k[1] - '1');
+        const char* sub = k + 3;
+        if (strcmp(sub, "homesens") == 0) {
+            r = { ListKind::HW, w, (uint8_t)(HW_HOME1 + w), false, {}, "원점 센서", "원점 센서 사용 (HARDWARE)" };
+            strcpy(r.key, k);
+            return true;
+        }
+        for (uint8_t i = 0; i < SET_WIN_KEY_COUNT; i++) {
+            if (strcmp(sub, SET_WIN_KEYS[i].key) != 0) continue;
+            r = { ListKind::WIN, w, SET_WIN_KEYS[i].idx, false, {}, SET_WIN_KEYS[i].name, "창 설정 (WINDOW 1/2 메뉴)" };
+            strcpy(r.key, k);
+            return true;
+        }
+        return false;
+    }
+    for (uint8_t i = 0; i < SET_KEY_COUNT; i++) {
+        const SetKey& e = SET_KEYS[i];
+        if (strcmp(k, e.key) != 0) continue;
+        r = { e.list, 0, e.idx, e.remote, {}, e.name, e.desc };
+        strcpy(r.key, k);
+        return true;
+    }
+    return false;
+}
+
+// 명령 답의 값 글자. 메뉴 글자를 쓰되 LCD 줄맞춤 빈칸은 하나로 줄이고, 시간은 0.01초까지,
+// 리밋은 %를 붙이고, 원점 센서가 꺼져 있으면 OFF만 (2026-12-15)
+void Ui::setValueText(const SetRef& r, int32_t v, char* out, size_t n) const {
+    const FieldDef& f = fieldOf(r.list, r.idx);
+    char b[24] = {};
+    if (f.fmt == F_TIME) {
+        if (v < 0) snprintf(b, sizeof(b), "-");
+        else snprintf(b, sizeof(b), "%ld.%02lds", (long)(v / 100), (long)(v % 100));
+    } else if (f.fmt == F_SENS && !v) {
+        strcpy(b, "OFF");
+    } else {
+        fmtFieldOf(r.list, r.win, b, r.idx, v);
+        if (f.fmt == F_PCT && v < PCT_MAX) strcat(b, "%");
+    }
+    size_t k = 0;
+    bool sp = true;                                  // 앞 빈칸도 뺀다
+    for (const char* p = b; *p && k + 1 < n; p++) {
+        if (*p == ' ') { if (!sp) out[k++] = ' '; sp = true; }
+        else { out[k++] = *p; sp = false; }
+    }
+    while (k && out[k - 1] == ' ') k--;
+    out[k] = 0;
+}
+
+// 한 줄: "day 20.0C 낮 온도"
+void Ui::setLine(const SetRef& r, Out& o) const {
+    char v[24] = {};
+    setValueText(r, getFieldOf(r.list, r.win, _s, r.idx), v, sizeof(v));
+    o.printf("%s %s %s\n", r.key, v, r.name);
+}
+
+// 값의 단위로 쓴 글 (0.1도는 "20.0", 분과 초는 정수)
+static void unitText(char* out, size_t n, uint8_t fmt, int32_t v) {
+    if (fmt == F_TEMP || fmt == F_OFFSET) {
+        long a = v < 0 ? -v : v;
+        snprintf(out, n, "%s%ld.%ld", v < 0 ? "-" : "", a / 10, a % 10);
+    } else {
+        snprintf(out, n, "%ld", (long)v);
+    }
+}
+
+static const char* unitName(uint8_t fmt) {
+    switch (fmt) {
+    case F_TEMP: case F_OFFSET: return "도";
+    case F_MINP: case F_MINM: case F_MINUTES: return "분";
+    case F_OPEN: return "초";
+    default: return "";
+    }
+}
+
+void Ui::setHelp(const SetRef& r, Out& o) const {
+    const FieldDef& f = fieldOf(r.list, r.idx);
+    int32_t cur = getFieldOf(r.list, r.win, _s, r.idx);
+    char v[24] = {};
+    setValueText(r, cur, v, sizeof(v));
+    o.printf("%s = %s\n%s: %s\n", r.key, v, r.name, r.desc);
+    if (!r.remote) { o.println("보기만 합니다. 현장의 설정 메뉴에서 바꿉니다."); return; }
+    if (f.fmt == F_ONOFF) { o.printf("on 또는 off. 예: /set %s %s\n", r.key, cur ? "off" : "on"); return; }
+    char a[12], b[12], st[12], ex[12];
+    unitText(a, sizeof(a), f.fmt, f.min);
+    unitText(b, sizeof(b), f.fmt, f.max);
+    unitText(st, sizeof(st), f.fmt, f.step);
+    int32_t e = cur + f.step <= f.max ? cur + f.step : cur - f.step;
+    unitText(ex, sizeof(ex), f.fmt, e);
+    o.printf("범위 %s~%s%s, %s%s 단위. 예: /set %s %s\n", a, b, unitName(f.fmt), st, unitName(f.fmt), r.key, ex);
+}
+
+void Ui::cmdSet(const char* arg, Out& o) {
+    char key[24] = {};
+    uint8_t k = 0;
+    while (arg[k] && arg[k] != ' ' && k < sizeof(key) - 1) { key[k] = arg[k]; k++; }
+    const char* val = arg + k;
+    while (*val == ' ') val++;
+    if (!key[0] || strcmp(key, "?") == 0) {
+        o.println("설정 (바꾸기: /set 항목 값, 항목 설명: /set 항목 ?)");
+        static const char* const HEAD[] = { "[온도]", "[변온관리]", "[소리]" };
+        static const ListKind LIST[] = { ListKind::TEMP, ListKind::VAR, ListKind::SOUND };
+        for (uint8_t g = 0; g < 3; g++) {
+            o.println(HEAD[g]);
+            for (uint8_t i = 0; i < SET_KEY_COUNT; i++) {
+                if (SET_KEYS[i].list != LIST[g]) continue;
+                SetRef r;
+                if (findSetKey(SET_KEYS[i].key, r)) setLine(r, o);
+            }
+        }
+        o.println("[구성, 보기만]");
+        SetRef r;
+        if (findSetKey("mc", r)) setLine(r, o);
+        if (findSetKey("tsensor", r)) setLine(r, o);
+        for (uint8_t w = 0; w < 2; w++) {
+            o.printf("[창 %u, 보기만]\n", (unsigned)(w + 1));
+            char kk[16];
+            for (uint8_t i = 0; i < SET_WIN_KEY_COUNT; i++) {
+                snprintf(kk, sizeof(kk), "w%u.%s", (unsigned)(w + 1), SET_WIN_KEYS[i].key);
+                if (findSetKey(kk, r)) setLine(r, o);
+            }
+            snprintf(kk, sizeof(kk), "w%u.homesens", (unsigned)(w + 1));
+            if (findSetKey(kk, r)) setLine(r, o);
+        }
+        return;
+    }
+    SetRef r;
+    if (!findSetKey(key, r)) {
+        o.printf("없는 항목: %s\n/set ? 로 항목 목록을 봅니다.\n", key);
+        return;
+    }
+    if (!*val || strcmp(val, "?") == 0) { setHelp(r, o); return; }
+    if (!r.remote) {
+        o.printf("%s 는 보기만 합니다. 현장의 설정 메뉴에서 바꿉니다.\n", r.key);
+        return;
+    }
+    const FieldDef& f = fieldOf(r.list, r.idx);
+    int32_t v = 0;
+    bool ok;
+    if (f.fmt == F_ONOFF) ok = NetRules::parseOnOff(val, v);
+    else if (f.fmt == F_TEMP || f.fmt == F_OFFSET) ok = NetRules::parseTenths(val, v);
+    else ok = NetRules::parseInt(val, v);
+    if (ok && f.fmt != F_ONOFF) ok = v >= f.min && v <= f.max && (v - f.min) % f.step == 0;
+    if (!ok) {
+        o.printf("바꾸지 않음: '%s' 는 맞지 않는 값입니다.\n", val);
+        setHelp(r, o);
+        return;
+    }
+    Settings tmp = _s;
+    setFieldOf(r.list, r.win, tmp, r.idx, v);
+    bool valid = r.list == ListKind::VAR ? SettingsRules::validVar(tmp.vt)
+               : (r.list == ListKind::TEMP ? SettingsRules::validTemp(tmp.temp) : true);
+    if (!valid) {
+        o.println("바꾸지 않음: 다른 설정과 맞지 않습니다.");
+        setHelp(r, o);
+        return;
+    }
+    int32_t old = getFieldOf(r.list, r.win, _s, r.idx);
+    char a[24] = {}, b[24] = {};
+    setValueText(r, old, a, sizeof(a));
+    if (old == v) { o.printf("%s = %s (그대로)\n", r.key, a); return; }
+    _s = tmp;
+    bool saved = Store::saveSettings(_s);
+    pushSettings(0, 0);
+    setValueText(r, v, b, sizeof(b));
+    ActLog::add(ActLog::USER, "설정 저장%s (%s): %s %s -> %s", saved ? "" : " 실패", _cmdSrc, fieldOf(r.list, r.idx).name, a, b);
+    Serial.printf("[set] %s %s = %s (%s)\n", saved ? "saved" : "NOT SAVED", fieldOf(r.list, r.idx).name, b, _cmdSrc);
+    o.printf("%s: %s -> %s%s\n", r.name, a, b, saved ? "" : " (플래시 저장 실패: 다시 켜면 예전 값)");
+}
+
+void Ui::cmdMode(const char* arg, Out& o, uint32_t now) {
+    static const char* const NAME[] = { "변온관리", "자동", "수동" };
+    uint8_t cur = _item == Item::VAR ? 0 : (_item == Item::TEMP ? 1 : 2);
+    if (!*arg) {
+        o.printf("지금 모드: %s\n바꾸기: /mode var | auto | manual\n", NAME[cur]);
+        return;
+    }
+    char a[12] = {};
+    for (uint8_t i = 0; arg[i] && i < sizeof(a) - 1; i++) a[i] = (char)tolower((unsigned char)arg[i]);
+    int8_t next = !strcmp(a, "var") ? 0 : (!strcmp(a, "auto") ? 1 : (!strcmp(a, "manual") ? 2 : -1));
+    if (next < 0) {
+        o.printf("모르는 모드: %s\n", arg);
+        cmdHelp("mode", o);
+        return;
+    }
+    if (next == cur) { o.printf("이미 %s 모드입니다.\n", NAME[cur]); return; }
+    if (next < 2 && !hasTemp()) {
+        o.println("바꾸지 않음: 온도 센서가 없어 변온관리와 자동은 쓸 수 없습니다.");
+        return;
+    }
+    ActLog::add(ActLog::USER, "%s: 모드 %s -> %s", _cmdSrc, NAME[cur], NAME[next]);
+    selectItem(next == 0 ? Item::VAR : (next == 1 ? Item::TEMP : Item::SYNC), true, now);
+    o.printf("모드: %s -> %s\n", NAME[cur], NAME[next]);
+}
+
 // 에러 기록에 새로 남은 것을 텔레그램으로 알린다 (2026-12-05 사용자 결정). 미확인이 이미 있는 같은 에러는
 // 기록이 늘지 않으므로 알림도 없다. 와이파이가 끊겨 있으면 네트워크 태스크가 붙은 뒤 보낸다
 void Ui::notifyError(uint8_t window, Cause c, uint32_t time) {
@@ -1153,7 +1459,9 @@ void Ui::remoteCommand() {
     char* buf = (char*)ps_malloc(cap);
     if (!buf) buf = (char*)malloc(cap = 8192);
     BufOut o(buf, buf ? cap : 0);
-    if (!command(line, o)) o.println("?");
+    _cmdSrc = "텔레그램";
+    if (!command(line, o)) o.println("모르는 명령입니다. /? 로 쓸 수 있는 명령을 봅니다.");
+    _cmdSrc = "시리얼";
     if (o.full) Serial.printf("[net] reply cut at %u bytes\n", (unsigned)o.len);
     Net::putReply(buf, o.len, o.full);                    // buf는 네트워크 태스크가 보낸 뒤 푼다
 }
@@ -1995,8 +2303,8 @@ uint8_t Ui::listCount() const {
     }
 }
 
-const FieldDef& Ui::field(uint8_t i) const {
-    switch (_list) {
+const FieldDef& Ui::fieldOf(ListKind k, uint8_t i) {
+    switch (k) {
     case ListKind::WIN:  return WIN_FIELDS[i];
     case ListKind::TEMP: return TEMP_FIELDS[i];
     case ListKind::HW:   return HW_FIELDS[i];
@@ -2006,8 +2314,8 @@ const FieldDef& Ui::field(uint8_t i) const {
     }
 }
 
-int32_t Ui::getField(const Settings& s, uint8_t i) const {
-    if (_list == ListKind::VAR) {
+int32_t Ui::getFieldOf(ListKind k, uint8_t win, const Settings& s, uint8_t i) const {
+    if (k == ListKind::VAR) {
         const VarTempSettings& v = s.vt;
         switch (i) {
         case V_RISE: return v.riseMin;
@@ -2026,7 +2334,7 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         default: return v.minT;
         }
     }
-    if (_list == ListKind::CLOCK) {
+    if (k == ListKind::CLOCK) {
         switch (i) {
         case C_YEAR: return _clkEdit.year;
         case C_MONTH: return _clkEdit.month;
@@ -2035,8 +2343,8 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         default: return _clkEdit.minute;
         }
     }
-    if (_list == ListKind::WIN) {
-        const WindowSettings& w = s.win[_listWin];
+    if (k == ListKind::WIN) {
+        const WindowSettings& w = s.win[win];
         switch (i) {
         case W_UP: return w.upTime;
         case W_DOWN: return w.downTime;
@@ -2050,7 +2358,7 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         default: return w.link ? 1 : 0;
         }
     }
-    if (_list == ListKind::TEMP) {
+    if (k == ListKind::TEMP) {
         const TempSettings& t = s.temp;
         switch (i) {
         case T_SET: return t.setT;
@@ -2059,7 +2367,7 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
         default: return t.offset;
         }
     }
-    if (_list == ListKind::HW) {
+    if (k == ListKind::HW) {
         switch (i) {
         case HW_MC: return s.relayUse ? 1 : 0;
         case HW_HOME1: return s.win[0].homeSensAuto ? 1 : 0;
@@ -2070,8 +2378,8 @@ int32_t Ui::getField(const Settings& s, uint8_t i) const {
     return i == S_CLICK ? (s.clickSound ? 1 : 0) : (s.alarmSound ? 1 : 0);
 }
 
-void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
-    if (_list == ListKind::VAR) {
+void Ui::setFieldOf(ListKind k, uint8_t win, Settings& s, uint8_t i, int32_t v) const {
+    if (k == ListKind::VAR) {
         VarTempSettings& t = s.vt;
         switch (i) {
         case V_RISE: t.riseMin = (uint8_t)v; break;
@@ -2091,7 +2399,7 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         }
         return;
     }
-    if (_list == ListKind::CLOCK) {
+    if (k == ListKind::CLOCK) {
         switch (i) {
         case C_YEAR: _clkEdit.year = (uint16_t)v; break;
         case C_MONTH: _clkEdit.month = (uint8_t)v; break;
@@ -2102,8 +2410,8 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         (void)s;
         return;
     }
-    if (_list == ListKind::WIN) {
-        WindowSettings& w = s.win[_listWin];
+    if (k == ListKind::WIN) {
+        WindowSettings& w = s.win[win];
         switch (i) {
         case W_UP: w.upTime = v; break;
         case W_DOWN: w.downTime = v; break;
@@ -2118,7 +2426,7 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         }
         return;
     }
-    if (_list == ListKind::TEMP) {
+    if (k == ListKind::TEMP) {
         TempSettings& t = s.temp;
         switch (i) {
         case T_SET: t.setT = (int16_t)v; break;
@@ -2128,7 +2436,7 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
         }
         return;
     }
-    if (_list == ListKind::HW) {
+    if (k == ListKind::HW) {
         switch (i) {
         case HW_MC: s.relayUse = v != 0; break;
         case HW_HOME1: s.win[0].homeSensAuto = v != 0; break;
@@ -2141,8 +2449,8 @@ void Ui::setField(Settings& s, uint8_t i, int32_t v) const {
     else s.alarmSound = v != 0;
 }
 
-void Ui::fmtField(char* out, uint8_t i, int32_t v) const {
-    const FieldDef& f = field(i);
+void Ui::fmtFieldOf(ListKind k, uint8_t win, char* out, uint8_t i, int32_t v) const {
+    const FieldDef& f = fieldOf(k, i);
     char b[16];
     switch (f.fmt) {
     case F_TIME:
@@ -2161,9 +2469,9 @@ void Ui::fmtField(char* out, uint8_t i, int32_t v) const {
         break;
     case F_SENS: {
         const char* r;
-        if (_list == ListKind::HW && i == HW_TSENS) r = _st.temp.found ? "FOUND" : "NONE";
+        if (k == ListKind::HW && i == HW_TSENS) r = _st.temp.found ? "FOUND" : "NONE";
         else {
-            const WindowStatus& w = _st.win[_list == ListKind::HW ? (uint8_t)(i - HW_HOME1) : _listWin];
+            const WindowStatus& w = _st.win[k == ListKind::HW ? (uint8_t)(i - HW_HOME1) : win];
             r = w.sensorFound ? "FOUND" : (w.sensorAbsent ? "NONE" : "WAIT");   // WAIT: ON이나 하한을 아직 못 봄
         }
         snprintf(out, 16, "%-6s %s", v ? "AUTO" : "OFF", r);
@@ -2211,6 +2519,12 @@ void Ui::fmtField(char* out, uint8_t i, int32_t v) const {
         strcpy(out, v ? "ON" : "OFF"); break;
     }
 }
+
+// 메뉴에서 연 목록의 항목. 텔레그램 /set은 목록을 직접 넘겨 같은 함수를 쓴다 (2026-12-15)
+const FieldDef& Ui::field(uint8_t i) const { return fieldOf(_list, i); }
+int32_t Ui::getField(const Settings& s, uint8_t i) const { return getFieldOf(_list, _listWin, s, i); }
+void Ui::setField(Settings& s, uint8_t i, int32_t v) const { setFieldOf(_list, _listWin, s, i, v); }
+void Ui::fmtField(char* out, uint8_t i, int32_t v) const { fmtFieldOf(_list, _listWin, out, i, v); }
 
 int32_t Ui::stepField(uint8_t i, int32_t v, int8_t dir, int32_t mul, bool& bumped) const {
     const FieldDef& f = field(i);

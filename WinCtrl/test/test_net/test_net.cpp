@@ -73,11 +73,13 @@ static void test_decide() {
 static void test_commands() {
     TgMsg m = {};
     m.chat = 111;
-    const char* cmd[] = { "/time", "/time 2026-12-05 16:00", "/raw", "/raw 24", "/log", "/log 3", "/log 12-12 13", "/raw@WinCtrl_001_bot 24", "/err", "/wifi", "/tg", "ERR" };
+    const char* cmd[] = { "/time", "/time 2026-12-05 16:00", "/raw", "/raw 24", "/log", "/log 3", "/log 12-12 13", "/raw@WinCtrl_001_bot 24", "/err", "/wifi", "/tg", "ERR",
+                          "/set", "/set ?", "/set day ?", "/set day 20.0", "/mode", "/mode auto", "/status ?",
+                          "/wifi ?", "/tg ?", "/wps ?", "/log ?" };
     for (const char* t : cmd) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::COMMAND); }
     const char* serialOnly[] = { "/wifi home 1234", "/wifi forget", "/tg token 1:A", "/tg chat 5", "/wps", "/d1", "/d3", "/d", "/d?" };
     for (const char* t : serialOnly) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::SERIAL_ONLY); }
-    const char* help[] = { "/start", "/help", "/d4", "/dd", "" };
+    const char* help[] = { "/start", "/help", "/d4", "/dd", "", "/?", "?" };
     for (const char* t : help) { strcpy(m.text, t); CHECK(decide(m, 111, 6000000) == TgAct::HELP); }
     strcpy(m.text, "/status@WinCtrl_001_bot");
     CHECK(decide(m, 111, 6000000) == TgAct::STATUS);
@@ -91,6 +93,31 @@ static void test_commands() {
     char s4[4];
     toCommand("/raw 24", s4, sizeof(s4));
     CHECK(strcmp(s4, "raw") == 0);
+}
+
+// /set 값 읽기 (2026-12-15)
+static void test_parse_values() {
+    int32_t v = 0;
+    CHECK(parseTenths("20", v) && v == 200);
+    CHECK(parseTenths("20.5", v) && v == 205);
+    CHECK(parseTenths("-1.5", v) && v == -15);
+    CHECK(parseTenths("+0.5", v) && v == 5);
+    CHECK(parseTenths("20.50", v) && v == 205);
+    CHECK(!parseTenths("20.55", v));
+    CHECK(!parseTenths("20.", v));
+    CHECK(!parseTenths("abc", v));
+    CHECK(!parseTenths("", v));
+    CHECK(!parseTenths("20도", v));
+    CHECK(parseInt("30", v) && v == 30);
+    CHECK(parseInt("-5", v) && v == -5);
+    CHECK(!parseInt("3.5", v));
+    CHECK(!parseInt("", v));
+    CHECK(parseOnOff("ON", v) && v == 1);
+    CHECK(parseOnOff("off", v) && v == 0);
+    CHECK(parseOnOff("1", v) && v == 1);
+    CHECK(parseOnOff("끔", v) && v == 0);
+    CHECK(parseOnOff("켬", v) && v == 1);
+    CHECK(!parseOnOff("yes", v));
 }
 
 static void test_bufout() {
@@ -118,6 +145,7 @@ int main() {
     RUN(test_parse_update);
     RUN(test_decide);
     RUN(test_commands);
+    RUN(test_parse_values);
     RUN(test_bufout);
     RUN(test_url);
     return finish();

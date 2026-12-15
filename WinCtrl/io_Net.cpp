@@ -439,16 +439,17 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
 
 static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
     send(cli, token, chat,
-         "WinCtrl 봇\n"
+         "WinCtrl 봇. 명령 뒤에 ? 를 붙이면 쓰는 법이 나옵니다 (예: /log ?, /set day ?)\n"
          "/status - 지금 상태\n"
+         "/set - 설정 보기. /set day 20.0 처럼 바꿈 (온도, 변온관리, 소리만)\n"
+         "/mode - 모드 보기. /mode var | auto | manual\n"
          "/err - 에러 기록 (최근 것부터, * 확인 안 함)\n"
          "/time - 시각. /time 2026-12-05 16:00 처럼 맞춤\n"
-         "/log 3 - 동작 로그 최근 3시간 (기본 24). /log 12-12 13 처럼 날짜와 시만\n"
-         "/raw 24 - 온도제어 30초 기록 최근 24시간 CSV 파일 (기본 1, 최대 72)\n"
+         "/log - 동작 로그 (기본 최근 24시간)\n"
+         "/raw - 온도제어 30초 기록 CSV 파일 (기본 1시간)\n"
          "/wifi - 와이파이와 텔레그램 상태\n"
          "/tg - 봇 설정 보기\n"
          "펌웨어 .bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
-         "(PlatformIO: .pio/build/<환경>/firmware.bin)\n"
          "와이파이, 봇 설정 바꾸기와 d1 d2 d3는 시리얼에서만.");
 }
 
