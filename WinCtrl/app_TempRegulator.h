@@ -95,6 +95,11 @@ struct TrParams {
     float fbStep = 0.1f;             // 단순 규칙: 한 번에 여는 양 (닫기는 2배)
     float fbHigh = 2.0f;
     uint32_t fbHoldMs = 1800000;     // 추정기가 이상하면 이 시간 단순 규칙으로
+    // 크게 여는 문제 (2026-12-15 사용자 결정). 창을 연 효과는 1~2.5분 뒤에야 보여, 그동안 계속 열면 지나치게 연다
+    uint32_t openHoldMs = 180000;    // 창을 더 연 뒤 이 시간은 더 열지 않는다 (닫기, 긴급 닫기는 그대로)
+    float leadMin = 2.0f;            // 판단 온도 = 온도 + 최근 기울기 × 이 분 (앞으로 될 온도로 판단)
+    uint8_t slopeSteps = 12;         // 기울기 구간: 10초 × 12 = 2분 (HIST_N보다 작게)
+    float slopeMax = 0.5f;           // 기울기 상·하한 (℃/분)
 };
 
 class TempRegulator {
@@ -166,8 +171,11 @@ private:
     float _sumT = 0, _sumU = 0;
     uint32_t _n = 0;
     uint32_t _lastEstMs = 0, _lastCtlMs = 0;
-    float _hist[8] = {};             // 10초 평균 온도 (긴급 닫기)
+    static const uint8_t HIST_N = 13;
+    float _hist[HIST_N] = {};        // 10초 평균 온도 (긴급 닫기, 기울기)
     uint8_t _histN = 0;
+    uint32_t _lastOpenMs = 0;        // 마지막으로 더 열라고 한 때
+    bool  _opened = false;
     float _Tm = 0;
     // 제어
     float _integ = 0;

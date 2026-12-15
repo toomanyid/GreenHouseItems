@@ -117,6 +117,19 @@ static void test_hot_day_opens_slowly() {
     CHECK(g.v[0].pos <= 1000 + 2 * 1400 + 10);
 }
 
+// 더 연 뒤 3분(openHoldMs)은 더 열지 않는다 (2026-12-15, 창 효과가 1~2.5분 늦게 보여 지나치게 열던 문제)
+static void test_open_hold() {
+    Rig g(25);
+    uint32_t noon = at(2026, 4, 20, 12, 0);
+    g.run(noon, 90, 30);                                       // 첫 판단은 약 70초에
+    cs_t first = g.v[0].pos;
+    CHECK(first > 1000 && first <= 1000 + 1400 + 10);         // 한 번 엶 (분당 10%)
+    g.run(noon + 90, 150, 30);                                 // 연 지 3분이 안 됨 (판단 두 번)
+    CHECK(g.v[0].pos == first);
+    g.run(noon + 240, 120, 30);
+    CHECK(g.v[0].pos > first);                                 // 3분 뒤 다시 엶
+}
+
 static void test_cold_closes_fast_and_hard() {
     Rig g(25);
     g.v[0].pos = g.v[1].pos = 1000 + 7000;                     // 반쯤 열림
@@ -260,6 +273,7 @@ int main() {
     RUN(test_estimator_finds_b);
     RUN(test_night_closes);
     RUN(test_hot_day_opens_slowly);
+    RUN(test_open_hold);
     RUN(test_cold_closes_fast_and_hard);
     RUN(test_emergency_close);
     RUN(test_invalid_no_jobs);

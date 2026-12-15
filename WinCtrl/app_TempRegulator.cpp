@@ -11,7 +11,7 @@ void TempRegulator::begin(const TmParams& ep, const TrParams& rp, float beta0, f
     _ep = ep; _r = rp;
     _est.begin(ep, _set, beta0, gamma);
     _started = false;
-    _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0;
+    _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0; _opened = false;
     _integ = 0; _one = false; _fallback = false;
     _deficit = 0; _sunsetDay = 0xFFFFFFFF;
     _decideNow = false; _recNew = false;
@@ -95,9 +95,9 @@ uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, floa
     } else if (clockS) {
         _est.step(dt, _Tm, uAvg, S, hour);
     }
-    for (uint8_t i = 7; i > 0; i--) _hist[i] = _hist[i - 1];
+    for (uint8_t i = HIST_N - 1; i > 0; i--) _hist[i] = _hist[i - 1];
     _hist[0] = _Tm;
-    if (_histN < 8) _histN++;
+    if (_histN < HIST_N) _histN++;
 
     uint8_t n = 0;
     bool decided = false;
@@ -171,6 +171,12 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
 
     float uT;
     float T = fb ? _Tm : _est.T();
+    // 앞으로 될 온도로 판단: 최근 2분 기울기만큼 앞당긴다 (창 효과가 1~2.5분 늦게 보이므로)
+    uint8_t w = _r.slopeSteps < HIST_N ? _r.slopeSteps : HIST_N - 1;
+    if (_r.leadMin > 0 && w > 0 && _histN > w) {
+        float slope = clampf((_hist[0] - _hist[w]) / (w * (_r.estMs / 60000.0f)), -_r.slopeMax, _r.slopeMax);
+        T += slope * _r.leadMin;
+    }
     L.T = T;
     // 불감대 안이면 그대로 둔다 (긴급 닫기는 빼고)
     bool hold = !closeOnly && fabsf(T - (_set + _r.setMargin)) <= _r.band;
@@ -215,6 +221,8 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     // 열기는 천천히, 닫기는 빠르게
     uT = clampf(uT, _uNow - _r.closeRate * dtCtl, _uNow + _r.openRate * dtCtl);
     if (closeOnly && uT > _uNow) uT = _uNow;
+    // 더 연 뒤 openHoldMs 동안은 더 열지 않는다 (그 효과가 보일 때까지)
+    if (uT > _uNow && _opened && now - _lastOpenMs < _r.openHoldMs) uT = _uNow;
     if (hold) uT = _uNow;
     L.uCmd = uT;
     _logged = true;
@@ -222,6 +230,7 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, const WinView v[2],
     bool toZero = uT <= 0.0005f && _uNow > 0.0005f;
     bool closeHard = uT <= 0.0005f && T < _set - _r.closeBelow;
     if (fabsf(uT - _uNow) < _r.duMin && !toZero && !closeHard) return 0;
+    if (uT > _uNow) { _lastOpenMs = now; _opened = true; }
     return makeJobs(uT, closeHard, v, jobs);
 }
 

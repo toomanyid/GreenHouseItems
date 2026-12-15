@@ -17,6 +17,14 @@
 //   옛 제어(dev)는 같은 날 펌웨어에서 지웠다 (위 dev 수치는 그 전 비교)
 //   C, UA 하루 보정은 이 모형에서 동작하지 않았고, 틀린 값이 들어가면 나빠져서 고정했다 (2026-12-03).
 //   제어기의 C, UA를 틀리게 넣은 결과: C 2.5 → 밴드 안 70%, C 0.4 → 모터 1101초, UA 0.02 → 72%
+// 2026-12-15: 크게 여는 문제. 12/13~12/15 raw로 재 보니 창 효과가 1~2.5분 늦게 나타나고(운반 지연),
+//   창의 실제 b는 0.05~0.15인데 추정기 b̂는 0.02~0.05였다. 시나리오 9~11(그 날들)과 지연·끊김을 더했다:
+//   DEAD=90 NOISE=0.005 QT=1 ./hm 10 8  (DEAD: 창 → 효과 운반 지연 초, NOISE: 측정 잡음 ℃, QT: 0.1도 버림)
+//   큰출렁 = 30% 넘게 열었다가 2% 아래로 닫은 횟수. 구간은 그날 설정에 처음 닿은 뒤만 센다.
+//   결과 (씨앗 8, RMS/저온분/열린저온/동작/모터초/큰출렁):
+//     옛 제어   9: 0.83/55.5/1.7/146/6063/11.9  10: 0.57/79.8/23.5/178/7824/16.8  11: 1.03/73.4/0.9/80/3199/7.0
+//     지금      9: 0.86/37.7/5.7/109/4073/8.6   10: 0.41/1.1/0.6/104/3155/4.5    11: 0.91/60.7/13.0/67/2663/5.4
+//   지금 = qB 10배 + 더 연 뒤 3분 안 열기 + 2분 기울기로 앞당긴 온도로 판단 (사용자 결정). 시나리오 1~8은 거의 같음
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -52,12 +60,15 @@ static const Scenario SC[] = {
     { "6 5일 (3일째 C×1.5)",{ 2026, 4, 20, 0, 0, 0 }, 5, 14, 6, 25, true,  true,  0.9, 12,  2 },
     { "7 12월 맑음 바람 없음",{ 2026, 12, 4, 0, 0, 0 }, 1,  4, 4, 25, false, false, 0.9, 0.2, -1 },
     { "8 12월 구름 + 바람",  { 2026, 12, 4, 0, 0, 0 }, 1,  4, 4, 25, true,  true,  0.9, 0.2, -1 },
+    { "9 12/13 15도 구름",   { 2026, 12, 13, 0, 0, 0 }, 1, 5.5, 4, 15, true,  false, 3.6, 0.2, -1 },
+    { "10 12/15 18.5 맑음",  { 2026, 12, 15, 0, 0, 0 }, 1, 6.5, 4, 18.5, false, false, 5.4, 0.2, -1 },
+    { "11 12/15 18.5 구름",  { 2026, 12, 15, 0, 0, 0 }, 1, 6.5, 4, 18.5, true, false, 5.4, 0.2, -1 },
 };
 static const int NSC = sizeof(SC) / sizeof(SC[0]);
 
 struct Res {
     double segMin = 0, inBand = 0, lowMin = 0, lowOpenMin = 0, highMin = 0, worst = 0;
-    unsigned moves = 0; double motorS = 0;
+    unsigned moves = 0; double motorS = 0; double sq = 0; unsigned swings = 0;
 };
 
 struct NewCtl {
@@ -79,6 +90,8 @@ struct NewCtl {
     const TempRegulator* reg() const { return &r; }
 };
 static double mixLagS = 20, sensLagS = 20;   // 섞임 지연(창 → 효과), 센서 지연 (1차, 초)
+static double deadS = 0, noiseC = 0.05;      // 창 → 효과 운반 지연(초), 측정 잡음(℃)
+static bool quantTrunc = false;               // 측정을 0.1도로 버림 (펌웨어 TempConv처럼)
 // 하우스 크기: 2026-12-04 시험 하우스 기록에 맞춤 (UA 0.018, 바람 없는 b 0.02). 사양 크기의 b 값에 BK를 곱한다.
 // 참 UA는 제어기 값(0.018)보다 10% 크게 둔다 (전에 0.06 대 0.05)
 static const double BK = 0.02 / 0.9;
@@ -99,6 +112,11 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
     double T = sc.beta + 3, Ts = T;
     Res res;
     bool segOn = false; uint32_t segDay = 0xFFFFFFFF;
+    bool reached = false, swingUp = false;
+    static const unsigned DL = 1200;              // 운반 지연 고리 (초)
+    static double dl[DL];
+    for (unsigned q = 0; q < DL; q++) dl[q] = 0;
+    unsigned dk = 0;
     // 날마다 날씨를 조금 바꾼다 (5일 시나리오)
     bool clouds = sc.clouds, windy = sc.windy; double bCalm = sc.bCalm * BK;
     for (uint32_t e = 0; e < total; e++) {
@@ -136,10 +154,17 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
             uPhys += p <= v[i].home ? 0 : (double)(p - v[i].home) / (v[i].limit - v[i].home);
         }
         uPhys /= 2;
-        uMix += (uPhys - uMix) / mixLagS;
+        // 큰 출렁임: 30% 넘게 열었다가 2% 아래로 닫음
+        if (uPhys > 0.3) swingUp = true;
+        if (swingUp && uPhys < 0.02) { res.swings++; swingUp = false; }
+        dl[dk % DL] = uPhys;
+        double uDel = deadS > 0 ? dl[(dk + DL - (unsigned)deadS) % DL] : uPhys;
+        dk++;
+        uMix += (uDel - uMix) / mixLagS;
         T += (alpha * S - (UA + b * uMix) * (T - tout) + d) / C / 60.0;
         Ts += (T - Ts) / sensLagS;
-        int16_t meas = (int16_t)lround((Ts + 0.05 * rng.gauss()) * 10);
+        double mv = (Ts + noiseC * rng.gauss()) * 10;
+        int16_t meas = quantTrunc ? (int16_t)floor(mv) : (int16_t)lround(mv);
 
         Job jobs[2] = {};
         uint8_t k = ctl.tick(e * 1000u, clk, meas, v, jobs);
@@ -154,10 +179,14 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
 
         // 지표: 환기 제어 구간 = 창을 다 닫았을 때의 평형 온도(참값)가 설정 + 0.5보다 높은 때 (환기가 필요한 때)
         (void)segDay;
-        segOn = tout + (alpha * S + d) / UA >= sc.Tset + 0.5;
+        // 아침에 데우는 동안은 빼고, 그날 설정에 처음 닿은 뒤부터 센다 (2026-12-15)
+        if (e % 86400 == 0) reached = false;
+        if (T >= sc.Tset) reached = true;
+        segOn = reached && S > 0.05 && tout + (alpha * S + d) / UA >= sc.Tset + 0.5;
         if (segOn) {
             double dv = T - sc.Tset;
             res.segMin += 1 / 60.0;
+            res.sq += dv * dv / 60.0;
             if (dv >= -0.5 && dv <= 2.0) res.inBand += 1 / 60.0;
             if (dv < -0.5) { res.lowMin += 1 / 60.0; if (uPhys > 0) res.lowOpenMin += 1 / 60.0; }
             if (dv > 2.0) res.highMin += 1 / 60.0;
@@ -180,21 +209,22 @@ void sweep(const char* who, int only, unsigned seeds) {
     double tb = 0, tl = 0, tlo = 0, th = 0, tm = 0, tmv = 0; int ns = 0;
     if (!quiet) printf("== %s (씨앗 %u개 평균) ==\n", who, seeds);
     if (!quiet)
-    printf("%-22s %7s %8s %7s %8s %7s %7s %6s %7s\n", "시나리오", "구간(분)", "밴드안%", "저온분", "열린저온", "고온분", "최저", "동작", "모터초");
+    printf("%-22s %7s %8s %6s %7s %8s %7s %7s %6s %7s %5s\n", "시나리오", "구간(분)", "밴드안%", "RMS", "저온분", "열린저온", "고온분", "최저", "동작", "모터초", "큰출렁");
     for (int i = 0; i < NSC; i++) {
         if (only >= 0 && i != only) continue;
         Res a; double worst = 0;
         for (unsigned sd = 1; sd <= seeds; sd++) {
             Res r = run<Ctl>(SC[i], sd, nullptr);
             a.segMin += r.segMin; a.inBand += r.inBand; a.lowMin += r.lowMin; a.lowOpenMin += r.lowOpenMin;
-            a.highMin += r.highMin; a.moves += r.moves; a.motorS += r.motorS;
+            a.highMin += r.highMin; a.moves += r.moves; a.motorS += r.motorS; a.sq += r.sq; a.swings += r.swings;
             if (r.worst < worst) worst = r.worst;
         }
         double n = seeds, days = SC[i].days;
         if (i < 5) { tb += a.segMin > 0 ? 100 * a.inBand / a.segMin : 0; tl += a.lowMin / n; tlo += a.lowOpenMin / n; th += a.highMin / n; tm += a.motorS / n; tmv += a.moves / n; ns++; }
-        if (!quiet) printf("%-22s %7.0f %7.1f%% %7.1f %8.1f %7.1f %+7.2f %6.0f %7.0f\n", SC[i].name, a.segMin / n / days,
-               a.segMin > 0 ? 100 * a.inBand / a.segMin : 0, a.lowMin / n / days, a.lowOpenMin / n / days,
-               a.highMin / n / days, worst, a.moves / n / days, a.motorS / n / days);
+        if (!quiet) printf("%-22s %7.0f %7.1f%% %6.2f %7.1f %8.1f %7.1f %+7.2f %6.0f %7.0f %5.1f\n", SC[i].name, a.segMin / n / days,
+               a.segMin > 0 ? 100 * a.inBand / a.segMin : 0, a.segMin > 0 ? sqrt(a.sq / a.segMin) : 0,
+               a.lowMin / n / days, a.lowOpenMin / n / days,
+               a.highMin / n / days, worst, a.moves / n / days, a.motorS / n / days, a.swings / n / days);
     }
     if (ns) printf("[%s] 1~5 평균: 밴드안 %.1f%% | 저온 %.0f분 (열린 채 %.1f분) | 고온 %.0f분 | 동작 %.0f번 | 모터 %.0f초\n",
                    who, tb / ns, tl / ns, tlo / ns, th / ns, tmv / ns, tm / ns);
@@ -203,6 +233,9 @@ void sweep(const char* who, int only, unsigned seeds) {
 int main(int argc, char** argv) {
     if (getenv("MIX")) mixLagS = atof(getenv("MIX"));
     if (getenv("SENS")) sensLagS = atof(getenv("SENS"));
+    if (getenv("DEAD")) deadS = atof(getenv("DEAD"));
+    if (getenv("NOISE")) noiseC = atof(getenv("NOISE"));
+    if (getenv("QT")) quantTrunc = true;
     if (argc > 1 && !strcmp(argv[1], "csv")) {
         int i = argc > 2 ? atoi(argv[2]) - 1 : 3; unsigned sd = argc > 3 ? (unsigned)atoi(argv[3]) : 1;
         printf("h,T,Tset,u,aS,b,tout,aS_est,b_est,tout_est,Q,fallback\n");

@@ -63,6 +63,8 @@ struct Sim {
     uint32_t relayOnSince = 0;
     bool     relayOn = false;
     uint32_t noDriveMs = 0;      // 방향 전환 시험용: 출력이 0인 시간
+    bool     startGlitch = false;  // 기동 첫 0.01초에 전류가 튀고 0.1초 동안 0으로 읽힘 (2026-12-13 W2)
+    uint32_t driveSteps = 0;
 
     void begin(const WindowSettings& s, Model m = Model::W50) {
         w.setSettings(s);
@@ -77,6 +79,8 @@ struct Sim {
         WindowInputs in;
         in.now = now;
         in.currentMa = p.current(out.dir, out.duty);
+        driveSteps = out.dir != 0 && out.duty > 0 ? driveSteps + 1 : 0;
+        if (startGlitch && driveSteps >= 1 && driveSteps <= 10) in.currentMa = driveSteps == 1 ? 500 : 0;
         in.driverFault = false;
         in.sensor = p.sensor();
         in.relayReady = ready;
@@ -353,6 +357,19 @@ static void test_upper_limit() {
     CHECK(sim.runUntil(WinState::MOVING, 3000));
     CHECK(sim.runUntilIdle(100000));
     CHECK(sim.w.state() == WinState::IDLE);
+}
+
+// 기동 1초 안에 전류가 튀었다 0으로 읽혀도 상한(끊김)으로 보지 않는다 (2026-12-13 W2가 0.01초에 "상한에 닿음")
+static void test_start_glitch_not_limit() {
+    Sim sim;
+    sim.p.u = 3000;
+    sim.startGlitch = true;
+    sim.begin(baseSettings());
+    sim.move(8000);
+    CHECK(sim.runUntilIdle(100000));
+    CHECK(sim.w.state() == WinState::IDLE);
+    CHECK(sim.w.pos() == 8000);
+    CHECK_NEAR(sim.p.u, 8000, 3);
 }
 
 static void test_overload_backoff() {
@@ -1426,6 +1443,7 @@ int main() {
     RUN(test_sensor_stuck_on_homing_continues);
     RUN(test_close_when_unknown_and_already_closed);
     RUN(test_upper_limit);
+    RUN(test_start_glitch_not_limit);
     RUN(test_overload_backoff);
     RUN(test_no_current);
     RUN(test_limit_early_top_resync);

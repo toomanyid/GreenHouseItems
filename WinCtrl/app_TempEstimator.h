@@ -24,8 +24,9 @@ struct TmParams {
     float b0 = 0.02f, alpha0 = 0.9f, d0 = 0.0f;
     // 상·하한 (b: 바람 없는 값의 1/4 ~ 10배)
     float bMin = 0.005f, bMax = 0.2f, alphaMax = 1.5f, dMax = 0.3f, betaMin = -25.0f, betaMax = 40.0f;
-    // 프로세스 노이즈 (분당 분산). qB와 b 처음 분산은 b 크기(사양의 약 1/45)에 맞춰 줄였다
-    float qT = 0.002f, qAlpha = 0.02f, qB = 0.000015f, qBeta = 0.001f, qD = 0.00005f;
+    // 프로세스 노이즈 (분당 분산). qB와 b 처음 분산은 b 크기(사양의 약 1/45)에 맞춰 줄였다.
+    // qB는 2026-12-15에 10배로: 창 효과를 해(α) 변화로 잘못 보아 b̂가 실제(0.05~0.15)보다 작게 머물렀다
+    float qT = 0.002f, qAlpha = 0.02f, qB = 0.00015f, qBeta = 0.001f, qD = 0.00005f;
     float bVar0 = 0.00012f;         // b 처음 불확실성 (σ ≈ 0.011)
     float betaVar0 = 9.0f;          // β 처음 불확실성 (℃²)
     float rMeas = 0.0025f;          // 10초 평균 온도의 측정 분산 (0.05℃²)

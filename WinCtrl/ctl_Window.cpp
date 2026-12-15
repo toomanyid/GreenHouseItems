@@ -670,7 +670,7 @@ void Window::checkRunning(const WindowInputs& in) {
     // 목표로 내려가는 중(MOVING 하강)에는 끊김을 보지 않는다. 부하가 가벼우면 하강 전류가 경계 아래로
     // 내려가 리밋 도달로 잘못 보기 때문 (2026-11-26). CLOSE, 원점 잡기, 측정의 하강은 하한을 끊김으로 찾으므로 그대로 본다
     bool downMove = _state == WinState::MOVING && _dir < 0;
-    if (!releasing && !downMove && _mon.stopped()) {
+    if (!releasing && !downMove && _mon.pastStartup() && _mon.stopped()) {
         onCurrentStopped(now, in.sensor);
         return;
     }
