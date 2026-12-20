@@ -913,24 +913,22 @@ void Ui::drainRecs() {
     }
 }
 
-// 2단계: 온도제어 판단 한 줄
+// 2단계: 온도제어가 움직인 판단 한 줄 (2026-12-20 "반응 보고 다시")
 void Ui::logDecision(const TempRec& r) const {
-    char q[12], u[12], a[12], b[12], be[12], st[12];
+    char st[12], T[12], v[12], P[12], s[12];
     fmtFixed(st, sizeof(st), r.setT, 10, false);
-    fmtFixed(q, sizeof(q), r.q, 1000, false);
-    fmtFixed(u, sizeof(u), r.uCmd, 10, false);
-    fmtFixed(a, sizeof(a), r.alpha, 1000, false);
-    fmtFixed(b, sizeof(b), r.b, 10000, false);
-    fmtFixed(be, sizeof(be), r.beta, 100, false);
+    fmtFixed(T, sizeof(T), r.d, 100, false);
+    fmtFixed(v, sizeof(v), r.alpha, 1000, false);
+    fmtFixed(P, sizeof(P), r.beta, 100, false);
+    fmtFixed(s, sizeof(s), r.uCmd, 10, false);
     char jobs[24] = "";
     for (uint8_t i = 0; i < 2; i++) {
         if (r.win[i] & 8) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u MOVE", (unsigned)(i + 1)); }
         if (r.win[i] & 16) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u CLOSE", (unsigned)(i + 1)); }
     }
-    Serial.printf("[temp] decide T %.2f set %s Q %s u %s%% (now %.1f%%) a %s b %s beta %s%s%s%s%s ->%s\n",
-                  (double)r.Tm, st, q, u, (double)(r.uAvg * 100), a, b, be,
-                  (r.flags & 2) ? " FALLBACK" : "", (r.flags & 8) ? " NIGHT" : "", (r.flags & 4) ? " ONE-WIN" : "",
-                  (r.flags & 16) ? " EMERGENCY" : "", jobs[0] ? jobs : " none");
+    Serial.printf("[temp] why %u T %s set %s v %s/min P %s step %ss (now %.1f%%) wait %u%s ->%s\n",
+                  (unsigned)(r.b & 0xFF), T, st, v, P, s, (double)(r.uAvg * 100), (unsigned)(r.b >> 8),
+                  (r.flags & 8) ? " NIGHT" : "", jobs[0] ? jobs : " none");
 }
 
 // 1초마다: 제어 태스크에 시각, 온도제어 30초 기록(플래시), 텔레그램 /status 글
@@ -951,13 +949,15 @@ void Ui::statsTick(uint32_t now) {
         // 텔레그램 /status 답 (30초마다 새로)
         _statusTextMs = now | 1;
         uint32_t sec = stamp & ~TEMP_REC_UPTIME;
-        char t[720], tt[8], st[8], p1[8], p2[8], uc[8];
+        char t[720], tt[8], st[8], p1[8], p2[8], vel[10], pr[10];
         fmtFixed(tt, sizeof(tt), _st.temp.temp, 10, !(_st.temp.found && _st.temp.valid));
         if (_st.temp.target == TARGET_NONE) strcpy(st, "없음");
         else fmtFixed(st, sizeof(st), _st.temp.target, 10, false);
         fmtFixed(p1, sizeof(p1), pos1, 10, pos1 < 0);
         fmtFixed(p2, sizeof(p2), pos2, 10, pos2 < 0);
-        fmtFixed(uc, sizeof(uc), _st.temp.uCmd, 10, false);
+        bool rdy = _st.temp.flags & 1;
+        fmtFixed(vel, sizeof(vel), _st.temp.vel, 1000, !rdy);
+        fmtFixed(pr, sizeof(pr), _st.temp.pred, 100, !rdy);
         DateTime d = Clock::fromSeconds(sec);
         char when[24];
         if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
@@ -971,11 +971,12 @@ void Ui::statsTick(uint32_t now) {
         else if (_st.temp.mode == TEMP_MODE_VAR) strcpy(mode, "변온관리 (시계 없음: 설정 온도로)");
         else strcpy(mode, "자동");
         int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
-                 "온도제어 개도 명령 %s%%%s\n기록 %lu건 (30초)",
+                 "속도 %s도/분, 3분 뒤 %s도%s%s\n기록 %lu건 (30초)",
                  PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, mode,
                  _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused && _st.temp.vtStage == (uint8_t)VtStage::NONE ? " (메뉴)" : "",
-                 tt, st, p1, p2, uc,
-                 (f & 2) ? " 단순 규칙" : ((f & 8) ? " 밤" : ((f & 4) ? " 한 창" : "")), (unsigned long)Store::rawCount());
+                 tt, st, p1, p2, vel, pr, (f & 8) ? ", 밤" : "",
+                 (_st.temp.why >> 8) & 1 ? ", 연 뒤 기다림" : ((_st.temp.why >> 8) & 2 ? ", 닫은 뒤 기다림" : ""),
+                 (unsigned long)Store::rawCount());
         // 오늘 해 (보정), 변온관리면 환기 예정과 상태
         VtDay sd;
         if (k > 0 && (size_t)k < sizeof(t) && vtDay(sd, _s.vt)) {
@@ -1158,7 +1159,9 @@ bool Ui::command(const char* line, Out& o) {
         if (n > cnt) n = cnt;
         o.printf("[raw] %lu of %lu records (30 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
                       (unsigned)TEMP_REC_VERSION);
-        o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,alpha,b,sigmaB,beta,d,innov,Q,uCmd%,flags,mode");
+        // 기록 모양 4 (2026-12-20): 판단 칸은 v(속도), why(이유|기다림<<8), sinceS(마지막 동작 뒤 초), P(예측), Tnow(30초 평균),
+        // vAct, PAct(마지막 동작 때 v, P), stepS(여닫은 초)
+        o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,v,why,sinceS,P,Tnow,vAct,PAct,stepS,flags,mode");
         DumpCtx ctx = { this, &o };
         Store::rawEach(n, [](const TempRec& r, void* c) {
             const Ui* ui = ((DumpCtx*)c)->ui;
@@ -1169,13 +1172,11 @@ bool Ui::command(const char* line, Out& o) {
             for (uint8_t i = 0; i < 2; i++)
                 o.printf(",%ld,%ld,%ld,%u", (long)r.pos[i], (long)r.home[i], (long)r.limit[i], (unsigned)r.win[i]);
             o.printf(",");
-            printFixed(o, r.alpha, 1000);  o.printf(",");
-            printFixed(o, r.b, 10000);     o.printf(",");
-            printFixed(o, r.sigmaB, 10000); o.printf(",");
+            printFixed(o, r.alpha, 1000);  o.printf(",%u,%u,", (unsigned)r.b, (unsigned)r.sigmaB);
             printFixed(o, r.beta, 100);    o.printf(",");
-            printFixed(o, r.d, 10000);     o.printf(",");
+            printFixed(o, r.d, 100);       o.printf(",");
             printFixed(o, r.innov, 1000);  o.printf(",");
-            printFixed(o, r.q, 1000);      o.printf(",");
+            printFixed(o, r.q, 100);       o.printf(",");
             printFixed(o, r.uCmd, 10);
             o.printf(",%u,%u\n", (unsigned)r.flags, (unsigned)r.mode);
         }, &ctx);
@@ -2951,20 +2952,21 @@ void Ui::drawMenu() {
             Fmt::amps(d, w.overloadDnMa);
             snprintf(l1, sizeof(l1), "%s ^%s v%s", m, u, d);
         } else if (_page == 4) {
-            // 하우스 모형 (2026-12-04): "A 0.900 B 0.0234"
-            header(l0, "DIAG MODEL", 5, pages);
-            char a[10], b[10];
-            fmtFixed(a, sizeof(a), _st.temp.alpha, 1000, !(_st.temp.flags & 1));
-            fmtFixed(b, sizeof(b), _st.temp.b, 10000, !(_st.temp.flags & 1));
-            snprintf(l1, sizeof(l1), "A %s B %s", a, b);
+            // 마지막 동작 (2026-12-20): "WHY 7 STEP 7.5s", 기다림 O(연 뒤) C(닫은 뒤), 밤이면 N
+            header(l0, "DIAG MOVE", 5, pages);
+            char s[10];
+            fmtFixed(s, sizeof(s), _st.temp.step, 10, false);
+            uint8_t w = (uint8_t)(_st.temp.why >> 8);
+            snprintf(l1, sizeof(l1), "W%u %ss%s%s", (unsigned)(_st.temp.why & 0xFF), s,
+                     (w & 1) ? " O" : ((w & 2) ? " C" : ""), (_st.temp.flags & 8) ? " N" : "");
         } else {
-            // 마지막 판단 (2026-12-04): "U 23.4% Q 0.123", 단순 규칙이면 끝에 F, 밤이면 N
+            // 속도와 예측 (2026-12-20): "V+0.123 P25.68", 6분 모이기 전은 -
             header(l0, "DIAG TEMP", 4, pages);
-            char u[10], q[10];
-            fmtFixed(u, sizeof(u), _st.temp.uCmd, 10, false);
-            fmtFixed(q, sizeof(q), _st.temp.q, 1000, false);
-            uint8_t f = _st.temp.flags;
-            snprintf(l1, sizeof(l1), "U %s%% Q %s%s", u, q, (f & 2) ? " F" : ((f & 8) ? " N" : ""));
+            char v[10], p[10];
+            bool rdy = _st.temp.flags & 1;
+            fmtFixed(v, sizeof(v), _st.temp.vel, 1000, !rdy);
+            fmtFixed(p, sizeof(p), _st.temp.pred, 100, !rdy);
+            snprintf(l1, sizeof(l1), "V%s%s P%s", rdy && _st.temp.vel >= 0 ? "+" : "", v, p);
         }
         break;
     }

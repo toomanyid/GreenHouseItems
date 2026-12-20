@@ -197,11 +197,11 @@ struct TempStatus {
     uint16_t nextS;        // 다음 판단까지 남은 초 (화면 표시용)
     bool     paused;       // 설정 메뉴나 수동 때문에 멈춤
     bool     manual;       // 수동 (위치 항목을 고름)
-    // 하우스 모형 온도제어 (2026-12-04): 마지막 10초 단계와 판단 (TempRec과 같은 단위)
-    int16_t  alpha;        // α̂ × 1000
-    uint16_t b;            // b̂ × 10000
-    int16_t  q;            // Q* × 1000 (℃/분)
-    uint16_t uCmd;         // 개도 명령 × 1000 (두 창 평균)
+    // 온도제어 "반응 보고 다시" (2026-12-20): 마지막 10초 단계 (TempRec과 같은 단위)
+    int16_t  vel;          // 속도 v × 1000 (℃/분)
+    int16_t  pred;         // 예측 P × 100 (℃)
+    uint16_t why;          // TempRec.b: 아래 8비트 마지막 단계의 동작 이유(TrWhy), 위 8비트 기다림
+    uint16_t step;         // 마지막 동작의 크기 × 10 (초)
     uint8_t  flags;        // TempRec.flags
     // 변온관리 (2026-12-06)
     uint8_t  mode;         // TEMP_MODE_*

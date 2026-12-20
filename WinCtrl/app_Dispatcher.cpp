@@ -19,15 +19,10 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
         _w[i].begin(i, model, now);
     }
     _relay.begin(now);
-    {
-        float beta, gamma;
-        TempClimate::normal(0, beta, gamma);      // 시계를 알면 그달 값으로 바꾼다
-        _temp.begin(TmParams(), TrParams(), beta, gamma);
-        _temp.setSetpoint(s.temp.setT);
-        _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
-        _regSet = s.temp.setT;
-        _month = 0;
-    }
+    _temp.begin(TmParams(), TrParams());
+    _temp.setSetpoint(s.temp.setT);
+    _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
+    _regSet = s.temp.setT;
     _vt.reset();
     _varOn = false;
     _estop.set(false);
@@ -169,12 +164,10 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
     // 비상정지: 버튼 뒤 전압이 없음. 눌림은 바로 받고, 풀림은 1초 동안 이어져야 받는다 (2026-12-12 사용자 결정)
     bool pressed = _estop.update(in.estopMv < ESTOP_OK_MV, now, _estop.value() ? ESTOP_RELEASE_MS : ESTOP_DEBOUNCE_MS);
     if (pressed != _logEstop) { _logEstop = pressed; note(Act::ESTOP, pressed, 0, 0, in.estopMv); }
-    bool wasEstop = _w[0].state() == WinState::ESTOP || _w[1].state() == WinState::ESTOP;
     for (uint8_t i = 0; i < 2; i++) {
         _w[i].setEstop(pressed, now);
         _w[i].allowFind(_bootDone && _modeKnown && !_menu);    // 메뉴에서는 측정을 할 수 있게 기다린다
     }
-    if (wasEstop && !pressed) _temp.decideNow();               // 풀면 1분을 기다리지 않고 판단
 
     // 창 2개의 상태 흐름. MC가 없으면 MC를 기다리지 않고 바로 구동한다
     bool ready = !_s.relayUse || _relay.ready();
@@ -243,16 +236,6 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             _tempValid = true;
         }
 
-        // 시계를 처음 알거나 달이 바뀌면 그달 평년값 (외기 처음 값, 일교차)
-        if (in.clockS) {
-            uint8_t m = Clock::fromSeconds(in.clockS).month;
-            if (m != _month) {
-                float beta, gamma;
-                TempClimate::normal(m, beta, gamma);
-                _temp.setClimate(beta, gamma);
-                _month = m;
-            }
-        }
         TempRegulator::WinView v[2];
         VarTemp::WinView vv[2];
         for (uint8_t i = 0; i < 2; i++) {
@@ -273,7 +256,6 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         // 위치를 찾고 되돌아가는 동안은 판단과 환기를 시작하지 않고, 끝나면 바로 판단한다 (2026-12-12)
         bool finding = false;
         for (uint8_t i = 0; i < 2; i++) if (_s.win[i].link && _w[i].finding()) finding = true;
-        if (_wasFinding && !finding) _temp.decideNow();
         _wasFinding = finding;
         // 변온관리: 단계에 따라 목표를 정하고, 환기는 직접 창을 연다. 시계가 없으면 자동처럼 설정 온도로
         _varOn = _var && in.clockS;
@@ -289,8 +271,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
         if (want != _regSet) {
             if (!_varOn) note(Act::TARGET, 0, 0, 0, _regSet, want);
             _regSet = want;
-            _temp.setSetpoint(want);
-            _temp.decideNow();                     // 목표가 바뀌면 바로 판단
+            _temp.setSetpoint(want);               // 다음 10초 판단부터 새 목표로 (기다림은 그대로)
         }
         Job jobs[2];
         uint8_t n = _temp.tick(now, in.clockS, _tempValid, _tempValue, _menu || _manual || pauseVar || finding, v, jobs);
@@ -300,16 +281,16 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
     return out;
 }
 
-// 온도 판단은 창을 움직일 때만 남긴다 (움직이지 않은 1분 판단은 30초 기록에 있다)
+// 온도 판단은 창을 움직일 때만 남긴다 (움직이지 않은 10초 판단은 30초 기록에 있다)
 void Dispatcher::noteDecide(const Job* jobs, uint8_t n) {
     const TempRec& r = _temp.lastRec();
-    uint8_t f = r.flags & 14;                    // 단순 규칙, 한 창, 밤
+    uint8_t f = r.flags & 8;                     // 밤
     if (f != _logFlags) { note(Act::TFLAGS, f, _logFlags); _logFlags = f; }
     if (!n) return;
     uint8_t move = 0, close = 0;
     for (uint8_t k = 0; k < n; k++) (jobs[k].type == JobType::CLOSE ? close : move) |= (uint8_t)(1 << jobs[k].window);
-    _acts.add(Act::DECIDE, ACT_NO_WIN, r.flags, move, close, (int32_t)(r.Tm * 100), r.setT, r.q, r.uCmd,
-              (int32_t)(r.uAvg * 1000), r.b);
+    _acts.add(Act::DECIDE, ACT_NO_WIN, (uint8_t)(r.b & 0xFF), move, close, r.d, r.setT, r.alpha, r.beta,
+              (int32_t)(r.uAvg * 1000), r.uCmd);
 }
 
 void Dispatcher::noteVar() {
@@ -359,10 +340,10 @@ void Dispatcher::fillStatus(Status& st) const {
         st.temp.vtAm = st.temp.vtPm = VENT_WAIT;
     }
     const TempRec& r = _temp.lastRec();
-    st.temp.alpha = r.alpha;
-    st.temp.b = r.b;
-    st.temp.q = r.q;
-    st.temp.uCmd = r.uCmd;
+    st.temp.vel = r.alpha;
+    st.temp.pred = r.beta;
+    st.temp.why = r.b;
+    st.temp.step = r.uCmd;
     st.temp.flags = r.flags;
     st.model = _model;
     st.bootDone = _bootDone;

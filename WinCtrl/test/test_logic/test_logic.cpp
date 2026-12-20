@@ -415,7 +415,7 @@ static void test_dispatcher_temp_lost() {
     CHECK(status.temp.valid);
 }
 
-// 온도제어(하우스 모형)의 10초 기록: 시각, 설정, 창, 수동 표시. 설정을 바꾸면 1분을 기다리지 않고 판단 (2026-12-04)
+// 온도제어의 10초 기록: 시각, 설정, 창, 수동 표시. 판단은 10초마다, 6분 모인 뒤부터 (2026-12-20 "반응 보고 다시")
 static void test_dispatcher_temp_records() {
     DSim s;
     Settings st = baseSettings();
@@ -430,21 +430,21 @@ static void test_dispatcher_temp_records() {
     CHECK(!s.d.takeTempRec(r));                               // 한 번만
     CHECK(r.time >= s.clockS && r.time < s.clockS + 20);
     CHECK(fabsf(r.Tm - 25.0f) < 0.01f && r.setT == st.temp.setT);
-    CHECK((r.flags & 1) && (r.flags & 32) && !(r.flags & 64));    // 돌아감, RTC, 아직 판단 안 함
+    CHECK(!(r.flags & 1) && (r.flags & 32) && !(r.flags & 64));   // 아직 6분 안 됨, RTC, 움직이지 않음
     CHECK((r.mode >> 4) == TEMP_STEP_VERSION && (r.mode & 3) == 0);
     CHECK((r.win[0] & 1) && ((r.win[0] >> 1) & 3) == (uint8_t)PosState::UNKNOWN);
 
-    // 10초마다 한 건, 1분이 지나면 판단 (flags 64)
-    unsigned n = 0, decided = 0;
-    for (int k = 0; k < 7; k++) { s.run(10000); while (s.d.takeTempRec(r)) { n++; if (r.flags & 64) decided++; } }
-    CHECK(n == 7 && decided == 1);
+    // 10초마다 한 건, 6분이 모이면 돌아감 (flags 1)
+    unsigned n = 0, ready = 0;
+    for (int k = 0; k < 36; k++) { s.run(10000); while (s.d.takeTempRec(r)) { n++; if (r.flags & 1) ready++; } }
+    CHECK(n == 36 && ready >= 1 && ready <= 3);
 
-    // 설정을 바꾸면 다음 10초 단계에서 바로 판단
+    // 설정을 바꾸면 다음 10초 단계부터 새 설정
     Settings st2 = st;
     st2.temp.setT = 200;
     s.d.settingsChanged(st2, 0, 0);
     s.run(10000);
-    CHECK(s.d.takeTempRec(r) && (r.flags & 64) && r.setT == 200);
+    CHECK(s.d.takeTempRec(r) && (r.flags & 1) && r.setT == 200);
 
     // 수동이면 멈춤 표시
     Alert man = { AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
@@ -1138,7 +1138,7 @@ static void test_dispatcher_temp_lost_stops() {
     s.d.fillStatus(st);
     CHECK(!st.temp.valid && st.events[(st.eventCount - 1) % EVENT_RING_SIZE].cause == Cause::TEMP_LOST);
     s.tempUa = 14000;
-    s.run(150000);
+    s.run(450000);                                            // 돌아오면 10초 값을 6분 다시 모은 뒤 판단 (2026-12-20)
     CHECK(s.p[0].u > u);
 
     DSim n;

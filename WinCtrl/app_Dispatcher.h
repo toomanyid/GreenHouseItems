@@ -72,8 +72,7 @@ private:
     Window      _w[2];
     RelayControl _relay;
     TempRegulator _temp;
-    uint8_t     _month = 0;
-    uint32_t    _nowMs = 0;          // 온도제어에 평년값을 넣은 달 (0 = 아직 시계 모름)
+    uint32_t    _nowMs = 0;
     HoldFilter  _estop;
 
     uint32_t    _startMs = 0;
@@ -94,7 +93,7 @@ private:
     VarTemp     _vt;
     VarTemp::Out _vo = {};           // 마지막 변온관리 결과 (시계가 있는 변온관리일 때만)
     bool        _varOn = false;      // 지난 주기에 변온관리가 돌았음
-    int16_t     _regSet = 0;         // 하우스 모형 제어에 넣은 목표
+    int16_t     _regSet = 0;         // 온도제어에 넣은 목표
     bool        _relayRestart = false;   // MC 없음 → 있음으로 바뀜: 다음 주기에 자가 점검부터
     int32_t     _lastTempUa = 0;         // 마지막으로 읽은 온도 센서 전류 (설정에서 켤 때 판단)
     int32_t     _lastRelayMv = 0;        // 디버그 표시용으로 마지막 입력과 출력을 둔다

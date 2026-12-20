@@ -1,5 +1,6 @@
 #include "io_ActText.h"
 #include "app_VarTemp.h"
+#include "app_TempRegulator.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -92,7 +93,7 @@ static const char* vent(bool pm) { return pm ? "오후 환기" : "오전 환기"
 static const char* both(uint8_t m) { return m == 3 ? "W1,W2" : (m == 1 ? "W1" : (m == 2 ? "W2" : "-")); }
 
 static void flagText(char* out, size_t n, uint8_t f) {
-    snprintf(out, n, "%s%s%s%s", (f & 8) ? " 밤" : "", (f & 2) ? " 단순규칙" : "", (f & 4) ? " 한창" : "", (f & 16) ? " 긴급닫기" : "");
+    snprintf(out, n, "%s", (f & 8) ? " 밤" : "");
 }
 
 void format(const ActEvent& e, char* out, size_t n) {
@@ -184,14 +185,13 @@ void format(const ActEvent& e, char* out, size_t n) {
         else snprintf(out, n, "온도 센서 %s: %ldµA, 마지막 온도 %s. 온도제어가 움직이던 창을 세움", e.a ? "범위 밖" : "끊김", (long)v[0],
                       Temp(v[1]).s);
         return;
-    case Act::DECIDE: {
-        char f[64];
-        flagText(f, sizeof(f), e.a);
-        snprintf(out, n, "판단:%s%s%s%s %s도 목표 %s도, 개도 %s%% -> %s%%, Q %s b %s%s", e.b ? " " : "", e.b ? both(e.b) : "", e.b ? " 이동," : "",
+    case Act::DECIDE:
+        // 2026-12-20 "반응 보고 다시": 이유, 지금 온도, 목표, 속도, 3분 뒤 예측, 지금 개도, 여닫은 초
+        snprintf(out, n, "판단 %s:%s%s%s%s %s도 목표 %s도, 속도 %s도/분, 예측 %s도, 개도 %s%%%s%s%s", trWhyName(e.a),
+                 e.b ? " " : "", e.b ? both(e.b) : "", e.b ? " 이동," : "",
                  e.c ? (e.c == 3 ? " W1,W2 닫기," : (e.c == 1 ? " W1 닫기," : " W2 닫기,")) : "", Num(v[0], 100).s, Num(v[1], 10).s,
-                 Num(v[4], 10).s, Num(v[3], 10).s, Num(v[2], 1000).s, Num(v[5], 10000).s, f);
+                 Num(v[2], 1000).s, Num(v[3], 100).s, Num(v[4], 10).s, v[5] ? ", " : "", v[5] ? Num(v[5], 10).s : "", v[5] ? "초" : "");
         return;
-    }
     case Act::TFLAGS: {
         char a[64], b[64];
         flagText(a, sizeof(a), e.b);

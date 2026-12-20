@@ -1,4 +1,6 @@
 // 하우스 모형 온도제어 시뮬레이터 (새 온도제어 사양 6절, 2026-12-03). 펌웨어에 들어가지 않는다.
+// 2026-12-20부터 펌웨어 제어기는 "반응 보고 다시"(하우스 모형을 쓰지 않음). 아래 수치는 그 전 제어기의 기록이다.
+// 새 규칙을 정한 시뮬은 12/19, 12/20 기록 다시 돌리기(지연 무작위)였고, 이 파일은 그 규칙을 시나리오로 돌려 보는 데 쓴다.
 //   g++ -std=c++11 -O2 -I. test/sim/house_model.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp -o /tmp/hm && /tmp/hm
 //   /tmp/hm csv 4 1 > out.csv   : 시나리오 4, 씨앗 1의 30초 기록 (그래프용)
 // "실제 하우스"는 사양 2장 모형에 섞임 지연(창 → 효과)과 센서 지연을 더했다. 참값은 제어기에 숨긴다.
@@ -75,14 +77,15 @@ struct NewCtl {
     TempRegulator r;
     void begin(const Scenario& s, double gamma) {
         TmParams ep; TrParams rp;
-        // 시험용: 환경 변수로 값 바꾸기 (예: P_Kp=0.2)
+        (void)gamma;
+        // 시험용: 환경 변수로 값 바꾸기 (예: P_bend=0.05). 2026-12-20부터 "반응 보고 다시"
 #define ENVF(st, f) if (getenv("P_" #f)) st.f = (float)atof(getenv("P_" #f));
-        ENVF(rp, setMargin) ENVF(rp, Kp) ENVF(rp, Ki) ENVF(rp, asym) ENVF(rp, kSigma) ENVF(rp, openRate) ENVF(rp, closeRate)
-        ENVF(rp, duMin) ENVF(rp, bOneOn) ENVF(rp, bOneOff) ENVF(rp, emgDrop) ENVF(rp, iMax) ENVF(rp, band)
-        ENVF(ep, qT) ENVF(ep, qAlpha) ENVF(ep, qB) ENVF(ep, qBeta) ENVF(ep, qD) ENVF(ep, rMeas) ENVF(ep, uMinB) ENVF(ep, betaVar0) ENVF(ep, C) ENVF(ep, UA)
-        if (getenv("P_ctlS")) rp.ctlMs = (uint32_t)(atof(getenv("P_ctlS")) * 1000);
+        ENVF(rp, band) ENVF(rp, predMin) ENVF(rp, openMinS) ENVF(rp, openMaxS) ENVF(rp, closeS) ENVF(rp, bend)
+        ENVF(rp, worsen) ENVF(rp, emgDrop)
+        if (getenv("P_capS")) rp.capMs = (uint32_t)(atof(getenv("P_capS")) * 1000);
+        if (getenv("P_capOverS")) rp.capOverMs = (uint32_t)(atof(getenv("P_capOverS")) * 1000);
         r.setSetpoint((int16_t)lround(s.Tset * 10));
-        r.begin(ep, rp, (float)s.betaGuess, (float)gamma);
+        r.begin(ep, rp);
     }
     uint8_t tick(uint32_t now, uint32_t clk, int16_t t, const TempRegulator::WinView v[2], Job j[2]) {
         return r.tick(now, clk, true, t, false, v, j);
@@ -195,8 +198,7 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
         const TempRegulator* r = ctl.reg();
         if (csv && e % 30 == 0) {
             fprintf(csv, "%.4f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f", e / 3600.0, T, sc.Tset, uPhys, alpha * S, b, tout);
-            if (r) fprintf(csv, ",%.3f,%.3f,%.3f,%.3f,%d", r->est().alpha() * S, r->est().b(), r->est().tout((float)h),
-                           r->Q(), r->last().fallback ? 1 : 0);
+            if (r) fprintf(csv, ",%.3f,%.3f,%u", r->v(), r->P(), (unsigned)(r->lastRec().b & 0xFF));
             fprintf(csv, "\n");
         }
     }

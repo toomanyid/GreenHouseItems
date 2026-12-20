@@ -35,8 +35,8 @@ enum class Act : uint8_t {
     ESTOP,          // a 1 눌림, 0 풀림. v 전압
     MC,             // a 0 뗌, 1 붙임, 2 전압 확인. v 전압
     TEMP_SENS,      // a 0 끊김, 1 범위 넘음, 2 돌아옴. v 전류(µA), 마지막 온도
-    DECIDE,         // 온도 판단으로 창을 움직임: a TempRec.flags, b 여닫을 창, c CLOSE할 창. v 온도×100, 목표, Q×1000, 개도×1000, 지금 개도×1000, b×10000
-    TFLAGS,         // 온도제어 상태가 바뀜: a 지금, b 전 (TempRec.flags의 2 단순 규칙, 4 한 창, 8 밤)
+    DECIDE,         // 온도 판단으로 창을 움직임: a 이유(TrWhy), b 여닫을 창, c CLOSE할 창. v 지금 온도×100, 목표, 속도×1000, 예측×100, 지금 개도×1000, 여닫은 초×10
+    TFLAGS,         // 온도제어 상태가 바뀜: a 지금, b 전 (TempRec.flags의 8 밤)
     TARGET,         // 목표 온도 바뀜: v 전, 지금
     STAGE,          // 변온관리 단계: a 지금, b 전. v 온도, 목표
     VENT,           // 환기: a VENT_*, b VentWhy, c 1 = 오후. v 온도

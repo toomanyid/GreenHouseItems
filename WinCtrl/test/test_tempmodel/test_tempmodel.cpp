@@ -1,4 +1,4 @@
-// 하우스 모형 온도제어의 PC 시험: 해 고도, 추정기, 제어기, 10초 기록과 다시 돌리기
+// 온도제어 PC 시험: 해 고도, (시뮬용) 추정기, "반응 보고 다시" 제어기(2026-12-20), 10초 기록과 다시 돌리기
 #include "../minitest.h"
 #include <cmath>
 #include <vector>
@@ -41,7 +41,7 @@ static void test_sun_shift() {
     for (int shift = 0; shift <= 1; shift++) {
         TempRegulator reg;
         TrParams rp;
-        reg.begin(TmParams(), rp, 2, 5);
+        reg.begin(TmParams(), rp);
         reg.setSunShift(shift ? 30 : 0, shift ? 30 : 0);
         reg.setSetpoint(150);
         Job jobs[2];
@@ -52,7 +52,7 @@ static void test_sun_shift() {
         reg.takeRec(r);
         CHECK(((r.flags & 8) != 0) == (shift == 1));          // 보정 30분이면 아직 밤
     }
-    CHECK(TEMP_STEP_VERSION == 2 && TEMP_REC_VERSION == 3);
+    CHECK(TEMP_STEP_VERSION == 4 && TEMP_REC_VERSION == 4);
 }
 
 // 참값이 일정한 하우스에서 창을 여닫으면 b를 찾아간다
@@ -75,23 +75,25 @@ struct Rig {
     TempRegulator r;
     TempRegulator::WinView v[2];
     uint32_t now = 0;
+    Job last = {};
     Rig(float setC) {
         TmParams ep; TrParams rp;
         r.setSetpoint((int16_t)lroundf(setC * 10));
-        r.begin(ep, rp, 15, 5);
+        r.begin(ep, rp);
         for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::VALID; v[i].pos = 1000; v[i].home = 1000; v[i].limit = 15000; }
     }
-    // 1초 간격으로 secs초 동안 같은 온도. 만든 잡을 그대로 위치에 반영하고 잡 수를 센다
-    unsigned run(uint32_t clk0, uint32_t secs, float tempC, bool valid = true, Job* last = nullptr) {
+    // 1초 간격으로 secs초. 온도는 T0에서 분당 rate씩. 만든 잡을 그대로 위치에 반영하고 잡 수를 센다
+    unsigned run(uint32_t clk0, uint32_t secs, float T0, float rate = 0, bool valid = true) {
         unsigned n = 0;
         for (uint32_t s = 0; s < secs; s++, now += 1000) {
             Job j[2];
-            uint8_t k = r.tick(now, clk0 ? clk0 + now / 1000 : 0, valid, (int16_t)lroundf(tempC * 10), false, v, j);
+            float T = T0 + rate * s / 60.0f;
+            uint8_t k = r.tick(now, clk0 ? clk0 + now / 1000 : 0, valid, (int16_t)lroundf(T * 10), false, v, j);
             for (uint8_t q = 0; q < k; q++) {
                 auto& w = v[j[q].window];
                 if (j[q].type == JobType::CLOSE) { w.pos = 0; w.posState = PosState::CLOSED; }
                 else { w.pos = j[q].target; w.posState = PosState::VALID; }
-                if (last) *last = j[q];
+                last = j[q];
             }
             n += k;
         }
@@ -99,100 +101,143 @@ struct Rig {
     }
 };
 
+static const uint32_t NOON = 0;   // 시계 없음: 밤 규칙 없이 ①~④만 (아래에서 낮 시각이 필요하면 at()으로)
+
 static void test_night_closes() {
     Rig g(25);
     g.v[0].pos = g.v[1].pos = 5000;
-    Job last = {};
-    g.run(at(2026, 4, 20, 23, 0), 120, 20, true, &last);
-    CHECK(last.type == JobType::CLOSE);
+    g.run(at(2026, 4, 20, 23, 0), 30, 20);                    // 밤은 6분을 기다리지 않는다
+    CHECK(g.last.type == JobType::CLOSE);
+    CHECK(g.v[0].posState == PosState::CLOSED && g.v[1].posState == PosState::CLOSED);
+    TempRec m;
+    CHECK(g.r.takeRec(m) && (m.flags & 8) && !(m.flags & 1));
+}
+
+// 10초 값이 6분 모이기 전에는 판단하지 않는다. 모이면 설정+0.5 넘는 예측에 5초 연다 (v = 0이면 최소 5초)
+static void test_waits_6min_then_opens_5s() {
+    Rig g(25);
+    CHECK(g.run(NOON, 350, 30) == 0);
+    CHECK(!g.r.ready());
+    CHECK(g.run(NOON, 20, 30) == 2);
+    CHECK(g.v[0].pos == 1000 + 500 && g.v[1].pos == 1000 + 500);
+}
+
+// 이미 넘쳤고(T > H) 반응이 없으면 3분 뒤 다시 연다 (상한 3분). 그 안에는 열지 않는다
+static void test_open_cap_over() {
+    Rig g(25);
+    g.run(NOON, 370, 30);
+    cs_t first = g.v[0].pos;
+    CHECK(g.run(NOON, 170, 30) == 0 && g.v[0].pos == first);
+    CHECK(g.run(NOON, 20, 30) == 2 && g.v[0].pos == first + 500);
+    TempRec m;
+    CHECK(g.r.takeRec(m) && (m.b & 0xFF) == 0 && (m.b >> 8) == 1);    // 지금 단계는 동작 없음, 연 뒤 기다림
+}
+
+// 빨리 오를수록 크게 연다: 분당 0.3도면 15초 (최대)
+static void test_open_scales_with_speed() {
+    Rig g(25);
+    g.run(NOON, 370, 25.0f, 0.3f);
+    CHECK(g.v[0].pos == 1000 + 1500);
+    TempRec m;
+    g.r.takeRec(m);
+    CHECK(m.uCmd == 150 && m.alpha > 280 && m.alpha < 320);
+}
+
+// 설정보다 낮으면 예측이 높아도 열지 않는다. 설정에 닿으면 연다
+static void test_no_open_below_set() {
+    Rig g(25);
+    for (int i = 0; i < 2; i++) { g.v[i].pos = 0; g.v[i].posState = PosState::CLOSED; }
+    CHECK(g.run(NOON, 600, 23.0f, 0.19f) == 0);              // 600초 뒤 약 24.9도
+    CHECK(g.run(NOON, 60, 24.9f + 0.0f, 0.19f) > 0);           // 25도를 넘으면 연다
+}
+
+// 떨어지는 중이면 예측이 높아도 더 열지 않는다
+static void test_no_open_while_falling() {
+    Rig g(25);
+    CHECK(g.run(NOON, 900, 28.0f, -0.05f) == 0);
+}
+
+// ① 열려 있는데 설정−0.5 아래면 home까지 한 번에, 가는 동안 다시 넣지 않는다. home에 닿으면 ④ CLOSE
+static void test_cold_home_then_close() {
+    Rig g(25);
+    g.v[0].pos = g.v[1].pos = 5000;
+    // 위치를 바로 바꾸지 않고 잡만 센다 (가는 중)
+    unsigned n = 0;
+    for (uint32_t s = 0; s < 470; s++, g.now += 1000) {
+        Job j[2];
+        n += g.r.tick(g.now, 0, true, 240, false, g.v, j);
+        if (n == 2) { CHECK(j[0].type == JobType::MOVE && j[0].target == 1000); }
+    }
+    CHECK(n == 2);                                              // 가는 동안 120초 안에는 다시 넣지 않음
+    g.v[0].pos = g.v[1].pos = 1000;
+    g.run(NOON, 20, 24.0f);
     CHECK(g.v[0].posState == PosState::CLOSED && g.v[1].posState == PosState::CLOSED);
 }
 
-static void test_hot_day_opens_slowly() {
+// ② 예측이 설정−0.5 아래면 10초 닫고, 반응이 없으면 상한(6분)까지 더 닫지 않는다
+static void test_close_10s_and_wait() {
     Rig g(25);
-    uint32_t noon = at(2026, 4, 20, 12, 0);
-    g.run(noon, 120, 30);
-    CHECK(g.v[0].pos > 1000 && g.v[1].pos > 1000);
-    // 열기는 1분에 최대 0.1 (14000cs의 10% = 1400cs)
-    CHECK(g.v[0].pos <= 1000 + 2 * 1400 + 10);
+    g.v[0].pos = g.v[1].pos = 8000;
+    unsigned k = g.run(NOON, 370, 25.5f, -0.12f);              // 6분 뒤 약 24.8도, 예측 약 24.4
+    CHECK(k == 2 && g.v[0].pos == 7000);
+    CHECK(g.run(NOON, 60, 24.78f, -0.12f) == 0);               // 같은 속도로 떨어짐: 반응도 나빠짐도 아직 없음
+    CHECK(g.v[0].pos == 7000);
 }
 
-// 더 연 뒤 3분(openHoldMs)은 더 열지 않는다 (2026-12-15, 창 효과가 1~2.5분 늦게 보여 지나치게 열던 문제)
-static void test_open_hold() {
-    Rig g(25);
-    uint32_t noon = at(2026, 4, 20, 12, 0);
-    g.run(noon, 90, 30);                                       // 첫 판단은 약 70초에
-    cs_t first = g.v[0].pos;
-    CHECK(first > 1000 && first <= 1000 + 1400 + 10);         // 한 번 엶 (분당 10%)
-    g.run(noon + 90, 150, 30);                                 // 연 지 3분이 안 됨 (판단 두 번)
-    CHECK(g.v[0].pos == first);
-    g.run(noon + 240, 120, 30);
-    CHECK(g.v[0].pos > first);                                 // 3분 뒤 다시 엶
-}
-
-static void test_cold_closes_fast_and_hard() {
-    Rig g(25);
-    g.v[0].pos = g.v[1].pos = 1000 + 7000;                     // 반쯤 열림
-    uint32_t noon = at(2026, 4, 20, 12, 0);
-    g.run(noon, 180, 22);                                      // 설정보다 3도 낮음
-    CHECK(g.v[0].pos < 1000 + 7000 - 2 * 7000 / 2 + 100 || g.v[0].posState == PosState::CLOSED);
-    g.run(noon + 180, 240, 22);
-    CHECK(g.v[0].posState == PosState::CLOSED);                // home을 지나 완전히 닫음
-}
-
+// 긴급 닫기: 30초에 0.5도 넘게 떨어지면 닫은 뒤 기다림을 보지 않고 바로 닫는다
 static void test_emergency_close() {
     Rig g(25);
-    uint32_t noon = at(2026, 4, 20, 12, 0);
-    g.v[0].pos = g.v[1].pos = 1000 + 3000;
-    g.run(noon, 125, 26.5f);                                   // 제어 판단을 막 지난 뒤
+    g.v[0].pos = g.v[1].pos = 8000;
+    g.run(NOON, 370, 25.3f);                                   // 불감대 안, 움직이지 않음
     cs_t before = g.v[0].pos;
-    Job last = {};
-    unsigned n = g.run(noon + 125, 35, 25.0f, true, &last);    // 30초 안에 1.5도 떨어짐
-    CHECK(n > 0);
-    CHECK(g.v[0].pos < before);
+    unsigned n = 0;
+    bool emg = false;
+    for (int k = 0; k < 8 && !n; k++) {
+        n += g.run(NOON, 10, 25.3f - 0.25f * (k + 1));         // 10초에 0.25도씩: 예측이 24.5 아래로 갈 때 지금 온도는 아직 위
+        TempRec m;
+        if (g.r.takeRec(m)) emg = (m.flags & 16) && (m.b & 0xFF) == (uint8_t)TrWhy::EMERGENCY;
+    }
+    CHECK(emg && n > 0 && g.v[0].pos < before);
 }
 
 static void test_invalid_no_jobs() {
     Rig g(25);
-    CHECK(g.run(at(2026, 4, 20, 12, 0), 300, 35, false) == 0);
+    CHECK(g.run(at(2026, 4, 20, 12, 0), 600, 35, 0, false) == 0);
 }
 
-static void test_no_clock_fallback() {
+// 센서가 끊겼다 돌아오면 처음부터 6분 모은다
+static void test_sensor_gap_restarts() {
     Rig g(25);
-    g.run(0, 120, 28);                                         // 시계 없음: 설정+2 넘으면 단순 규칙으로 연다
-    CHECK(g.v[0].pos > 1000);
-    CHECK(g.r.last().fallback);
+    g.run(NOON, 370, 25);
+    CHECK(g.r.ready());
+    g.run(NOON, 60, 25, 0, false);
+    g.run(NOON, 20, 25);
+    CHECK(!g.r.ready());
 }
 
-// 불감대 (0.3도, 2026-12-06): 안이면 창을 그대로, 밖이면 움직인다 (시계 없음 = 단순 규칙으로 본다)
+// 불감대 안이면 그대로 둔다
 static void test_deadband_holds() {
-    Rig g(25);
-    for (int i = 0; i < 2; i++) g.v[i].pos = 5000;            // 열린 창
-    CHECK(g.run(0, 300, 24.8f) == 0);                          // 설정 −0.2도: 전에는 20% 닫았다
-    CHECK(g.r.last().hold && g.v[0].pos == 5000);
-    CHECK(g.run(0, 120, 24.6f) > 0);                           // 설정 −0.4도: 닫는다
-    CHECK(!g.r.last().hold && g.v[0].pos < 5000);
+    for (int k = 0; k < 2; k++) {
+        Rig g(25);
+        for (int i = 0; i < 2; i++) g.v[i].pos = 5000;
+        CHECK(g.run(NOON, 900, k ? 25.4f : 24.6f) == 0);
+    }
 }
 
-// 10초 기록(TempRec)과 월별 평년값
-static void test_record_and_climate() {
-    float b0, g0;
-    TempClimate::normal(1, b0, g0);
-    CHECK(b0 < 0 && g0 > 3);
-    TempClimate::normal(13, b0, g0);                           // 잘못된 달은 4월
-    CHECK(b0 > 12 && b0 < 13);
+// 10초 기록(TempRec): 밤
+static void test_record() {
     Rig g(25);
     TempRec m;
     CHECK(!g.r.takeRec(m));                                    // 아직 돌지 않음
     g.run(at(2026, 4, 20, 23, 0), 120, 20);
     CHECK(g.r.takeRec(m));
-    CHECK(m.flags & 1);
     CHECK(m.flags & 8);                                        // 밤
     CHECK(m.flags & 32);                                       // 시계 있음
-    CHECK(m.b == 200 && m.alpha == 0);                         // 밤에는 α = 0, b는 처음 값(0.02 × 10000) 그대로
-    CHECK(m.uCmd == 0);
+    CHECK(!(m.flags & 1) && m.alpha == 0);                     // 6분 전: 속도 없음
+    CHECK(m.d == 2000 && m.beta == 2000);
     CHECK(m.dtMs == 10000 && fabsf(m.Tm - 20.0f) < 1e-4f);
     CHECK(m.time == at(2026, 4, 20, 23, 0) + m.ms / 1000);
+    CHECK((m.mode >> 4) == TEMP_STEP_VERSION);
 }
 
 // 기록만으로 다시 돌리면 같은 판단이 나온다 (test/sim/replay_raw.cpp가 하는 일)
@@ -200,13 +245,14 @@ static void test_replay_same() {
     Rig g(24);
     uint32_t clk0 = at(2026, 4, 20, 9, 0);
     std::vector<TempRec> recs;
-    // 3시간: 해가 오르며 더워지다가 구름(급히 식음), 중간에 설정 바꿈
+    // 3시간: 해가 오르며 더워지다가 구름(급히 식음), 중간에 설정 바꿈, 멈춤, 센서 끊김
     for (uint32_t s = 0; s < 3 * 3600; s++, g.now += 1000) {
         float T = 22.0f + s / 900.0f;
-        if (s > 5400 && s < 5700) T -= (s - 5400) / 120.0f;
-        if (s == 7200) g.r.setSetpoint(260), g.r.decideNow();
+        if (s > 5400) T -= (s < 5700 ? s - 5400 : 300) / 50.0f;      // 5분에 6도
+        if (s == 7200) g.r.setSetpoint(260);
+        bool valid = !(s > 8000 && s < 8100);
         Job j[2];
-        uint8_t k = g.r.tick(g.now, clk0 + g.now / 1000, true, (int16_t)lroundf(T * 10), s > 9000 && s < 9300, g.v, j);
+        uint8_t k = g.r.tick(g.now, clk0 + g.now / 1000, valid, (int16_t)lroundf(T * 10), s > 9000 && s < 9300, g.v, j);
         for (uint8_t q = 0; q < k; q++) {
             auto& w = g.v[j[q].window];
             if (j[q].type == JobType::CLOSE) { w.pos = 0; w.posState = PosState::CLOSED; }
@@ -215,18 +261,23 @@ static void test_replay_same() {
         TempRec r;
         if (g.r.takeRec(r)) recs.push_back(r);
     }
-    CHECK(recs.size() >= 1070 && recs.size() <= 1080);
-    unsigned decided = 0, moved = 0;
-    for (auto& r : recs) { if (r.flags & 64) decided++; if ((r.win[0] | r.win[1]) & 24) moved++; }
-    CHECK(decided > 150 && moved > 5);
+    CHECK(recs.size() >= 1060 && recs.size() <= 1080);
+    unsigned moved = 0, opened = 0, closed = 0;
+    for (auto& r : recs) {
+        if (r.flags & 64) moved++;
+        uint8_t w = r.b & 0xFF;
+        if (w >= (uint8_t)TrWhy::OPEN && w <= (uint8_t)TrWhy::OPEN_CAP) opened++;
+        if (w >= (uint8_t)TrWhy::HOME && w <= (uint8_t)TrWhy::CLOSE_CAP) closed++;
+    }
+    CHECK(moved > 5 && opened > 3 && closed > 0);
 
     TempRegulator p;
     p.setSetpoint(recs[0].setT);
-    p.begin(TmParams(), TrParams(), 15, 5);
+    p.begin(TmParams(), TrParams());
     int16_t set = recs[0].setT;
     bool same = true;
     for (auto& r : recs) {
-        if (r.setT != set) { set = r.setT; p.setSetpoint(set); p.decideNow(); }
+        if (r.setT != set) { set = r.setT; p.setSetpoint(set); }
         TempRegulator::WinView v[2];
         for (int i = 0; i < 2; i++) {
             v[i].eligible = r.win[i] & 1;
@@ -241,7 +292,7 @@ static void test_replay_same() {
     CHECK(same);
 }
 
-// 10초 단계 3개를 30초 기록으로: 평균, 합, 그 30초에 있었던 판단과 이동 (2026-12-12)
+// 10초 단계 3개를 30초 기록으로: 평균, 합, 그 30초에 있었던 동작과 그 이유 (2026-12-12, 이유는 2026-12-20)
 static void test_packed_record() {
     TempRecPack m;
     TempRec r = {}, o = {};
@@ -249,6 +300,7 @@ static void test_packed_record() {
     for (int k = 0; k < 3; k++) {
         r.time = 1000 + k * 10; r.ms = k * 10000; r.dtMs = 10010;
         r.Tm = 20.0f + k; r.uAvg = 0.1f * k; r.innov = (int16_t)(k * 10);
+        r.b = (uint16_t)((k == 1 ? (uint8_t)TrWhy::OPEN : 0) | (k == 2 ? 0x100 : 0));
         r.pos[0] = k * 100;
         r.flags = (uint8_t)(1 | 32 | (k == 1 ? 64 | 16 : 0));
         r.win[0] = (uint8_t)(1 | (k == 1 ? 8 : 0));
@@ -256,7 +308,7 @@ static void test_packed_record() {
         r.mode = (uint8_t)((TEMP_STEP_VERSION << 4) | 4);
         CHECK(m.add(r, o) == (k == 2));
     }
-    CHECK(fabsf(o.Tm - 21.0f) < 1e-4f && fabsf(o.uAvg - 0.1f) < 1e-4f && o.innov == 10 && o.dtMs == 30030);
+    CHECK(fabsf(o.Tm - 21.0f) < 1e-4f && fabsf(o.uAvg - 0.1f) < 1e-4f && o.innov == 20 && o.dtMs == 30030 && o.b == (0x100 | (uint8_t)TrWhy::OPEN));
     CHECK(o.time == 1020 && o.pos[0] == 200 && o.flags == (1 | 32 | 64 | 16) && o.win[0] == (1 | 8) && o.win[1] == (1 | 16));
     CHECK((o.mode >> 4) == TEMP_REC_VERSION && (o.mode & 15) == 4);
     CHECK(!m.add(r, o) && m.flush(o) && o.Tm == 22.0f && !(o.flags & 64) && o.win[0] == 1 && !m.flush(o));   // 앞 것이 남지 않음
@@ -265,19 +317,23 @@ static void test_packed_record() {
 }
 
 int main() {
-    RUN(test_record_and_climate);
+    RUN(test_record);
     RUN(test_replay_same);
     RUN(test_packed_record);
     RUN(test_sun_shift);
     RUN(test_sun);
     RUN(test_estimator_finds_b);
     RUN(test_night_closes);
-    RUN(test_hot_day_opens_slowly);
-    RUN(test_open_hold);
-    RUN(test_cold_closes_fast_and_hard);
+    RUN(test_waits_6min_then_opens_5s);
+    RUN(test_open_cap_over);
+    RUN(test_open_scales_with_speed);
+    RUN(test_no_open_below_set);
+    RUN(test_no_open_while_falling);
+    RUN(test_cold_home_then_close);
+    RUN(test_close_10s_and_wait);
     RUN(test_emergency_close);
     RUN(test_invalid_no_jobs);
-    RUN(test_no_clock_fallback);
+    RUN(test_sensor_gap_restarts);
     RUN(test_deadband_holds);
     return finish();
 }
