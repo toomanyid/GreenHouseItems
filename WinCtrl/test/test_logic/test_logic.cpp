@@ -693,6 +693,24 @@ static void test_settings_load() {
     CHECK(!SettingsRules::validWindow(dr.win[0]));
     dr.win[0].driftDn = 42;
     CHECK(SettingsRules::load(&dr, sizeof(dr), m) == SettingsRules::LOAD_OK && m.win[0].driftDn == 42);
+    // 6 → 7: 환기량 모양(VENT EXP)이 생김. 0으로 채우고 나머지는 그대로 (2026-12-22)
+    struct V6 { uint16_t version; WindowSettings win[2]; TempSettings temp; bool clickSound; bool alarmSound;
+                bool relayUse; bool basicAcked; VarTempSettings vt; };
+    V6 o6;
+    memset(&o6, 0, sizeof(o6));
+    o6.version = 6;
+    o6.win[0] = cur.win[0]; o6.win[1] = cur.win[1]; o6.win[0].driftDn = 37;
+    o6.temp = cur.temp; o6.clickSound = true; o6.alarmSound = false; o6.relayUse = true; o6.basicAcked = true;
+    o6.vt = cur.vt; o6.vt.eveT = 190;
+    CHECK(SettingsRules::load(&o6, sizeof(o6), m) == SettingsRules::LOAD_MIGRATED);
+    CHECK(m.version == SETTINGS_VERSION && m.ventExp == 0 && m.win[0].driftDn == 37 && m.vt.eveT == 190 && !m.alarmSound);
+    CHECK(SettingsRules::load(&o6, sizeof(o6) - 1, m) == SettingsRules::LOAD_NONE);
+    CHECK(SettingsRules::load(&o5, sizeof(o5), m) == SettingsRules::LOAD_MIGRATED && m.ventExp == 0);
+    Settings ve = cur;
+    ve.ventExp = -100;
+    CHECK(SettingsRules::load(&ve, sizeof(ve), m) == SettingsRules::LOAD_OK && m.ventExp == -100);
+    ve.ventExp = 101;
+    CHECK(SettingsRules::load(&ve, sizeof(ve), m) == SettingsRules::LOAD_NONE);
     Settings badv = cur;
     badv.vt.amMin = 7;                                          // 5분 단위가 아님
     CHECK(SettingsRules::load(&badv, sizeof(badv), m) == SettingsRules::LOAD_NONE);
@@ -1031,8 +1049,10 @@ static void test_dispatcher_find_at_boot() {
     CHECK_NEAR(s.p[0].u, 10000, 60);                          // 내려갔다가 있던 자리로
     CHECK_NEAR(s.p[1].u, 9000, 60);
     double u = s.p[0].u;
-    s.run(180000);                                            // 더우므로 온도제어가 더 연다
-    CHECK(s.p[0].u > u + 300);
+    s.run(180000);
+    // 온도제어가 창을 건너뛰지 않는다 (2026-12-22 모형 예측: 내려갔다 다시 연 효과가 아직 오지 않은 것을 알아
+    // 온도가 그대로인 이 시험에서는 조금 닫는다. 01.08은 더 열었다)
+    CHECK(fabs(s.p[0].u - u) > 300);
 
     // 수동이어도 찾고, 온도제어는 하지 않는다
     DSim m;

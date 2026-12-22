@@ -14,7 +14,8 @@
 //   4: MC 사용, 구성 경고 확인 추가 (2026-11-28)
 //   5: 변온관리 추가 (2026-12-06). 옛 설정에서 옮기면 변온관리는 기본값
 //   6: 창별 하강 흘러내림(driftDn) 추가 (2026-12-10). 옛 설정에서 옮기면 0
-const uint16_t SETTINGS_VERSION = 6;
+//   7: 환기량 모양(ventExp) 추가 (2026-12-22). 옛 설정에서 옮기면 0
+const uint16_t SETTINGS_VERSION = 7;
 const size_t   SETTINGS_RAW_MAX = 512;    // 저장된 바이트를 읽을 버퍼 크기 (옛 모양 포함)
 
 // 범위 (내부 단위)
@@ -38,6 +39,8 @@ const int16_t RANGE_VT_DROP_MIN = 5;       // 떨어짐 0.5~5.0도 (0.5도 단�
 const int16_t RANGE_VT_DROP_MAX = 50;
 const int16_t RANGE_TEMP_MIN    = 0;       // 온도 설정 0.0~50.0도 (설정 온도와 같음)
 const int16_t RANGE_TEMP_MAX    = 500;
+const int16_t RANGE_VENTEXP_MIN = -100;    // 환기량 모양 VENT EXP (2026-12-22)
+const int16_t RANGE_VENTEXP_MAX = 100;
 
 namespace SettingsRules {
     void defaults(Settings& s);
@@ -53,6 +56,7 @@ namespace SettingsRules {
     bool validWindow(const WindowSettings& w);
     bool validTemp(const TempSettings& t);
     bool validVar(const VarTempSettings& v);
+    bool validVentExp(int16_t e);
     bool valid(const Settings& s);
 
     // 저장된 바이트를 지금 모양으로 읽는다. 옛 버전이면 한 버전씩 옮긴다.

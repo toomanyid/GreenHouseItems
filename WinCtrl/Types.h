@@ -137,6 +137,7 @@ struct Settings {
     bool           relayUse;     // 주 차단 MC 있음. 끄면 MC 자가 점검과 감시를 하지 않는다
     bool           basicAcked;   // 처음 켤 때의 구성 경고를 확인함 (한 번만 보인다)
     VarTempSettings vt;          // 변온관리 (저장 모양 5, 2026-12-06)
+    int16_t        ventExp;      // 환기량 모양 VENT EXP −100~100, 0 = 개도 그대로 (저장 모양 7, 2026-12-22)
 };
 
 // ============================================================
@@ -197,11 +198,11 @@ struct TempStatus {
     uint16_t nextS;        // 다음 판단까지 남은 초 (화면 표시용)
     bool     paused;       // 설정 메뉴나 수동 때문에 멈춤
     bool     manual;       // 수동 (위치 항목을 고름)
-    // 온도제어 "반응 보고 다시" (2026-12-20): 마지막 10초 단계 (TempRec과 같은 단위)
+    // 온도제어 "모형 예측" (2026-12-22): 마지막 10초 단계 (TempRec과 같은 단위)
     int16_t  vel;          // 속도 v × 1000 (℃/분)
-    int16_t  pred;         // 예측 P × 100 (℃)
-    uint16_t why;          // TempRec.b: 아래 8비트 마지막 단계의 동작 이유(TrWhy), 위 8비트 기다림
-    uint16_t step;         // 마지막 동작의 크기 × 10 (초)
+    int16_t  pred;         // 그대로 두면 12분 뒤 예측 × 100 (℃)
+    uint16_t why;          // TempRec.b: 아래 8비트 마지막 단계의 동작 이유(TrWhy), 위 8비트 1 선 뒤 기다림, 2 움직이는 중
+    uint16_t step;         // 마지막 동작의 목표 환기량 × 1000
     uint8_t  flags;        // TempRec.flags
     // 변온관리 (2026-12-06)
     uint8_t  mode;         // TEMP_MODE_*

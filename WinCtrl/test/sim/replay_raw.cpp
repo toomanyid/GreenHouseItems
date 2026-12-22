@@ -1,11 +1,11 @@
 // 보드의 온도제어 기록(`raw` 출력)을 PC에서 다시 돌린다 (2026-12-04). 펌웨어에 들어가지 않는다.
-// 2026-12-20부터 온도제어는 "반응 보고 다시"(기록 모양 4). 보드는 30초 기록을 남기므로 10초 단계로 나누고 온도는 앞뒤 기록의
+// 2026-12-22부터 온도제어는 "모형 예측"(기록 모양 5, 01.09). 보드는 30초 기록을 남기므로 10초 단계로 나누고 온도는 앞뒤 기록의
 // 평균 사이를 곧게 이어 넣는다: 보드와 똑같지는 않고 가깝다 (동작 횟수와 이유를 견준다).
 // 옛 기록(모양 1~3)도 입력 칸(온도, 창, 설정, 시각)은 같으므로 새 규칙으로 다시 돌려 볼 수 있다 (보드 쪽 판단 칸은 견주지 않음).
 //   g++ -std=c++11 -O2 -I. test/sim/replay_raw.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp -o /tmp/rr
 //   /tmp/rr raw.txt                      : 보드와 같은 값으로 다시 돌려 동작 횟수와 이유를 견준다 (요약)
-//   /tmp/rr raw.txt bend=0.05 ...        : 값을 바꿔 그때 어떤 동작이 나왔을지 (band, predMin, openMin, openMax, closeS, bend,
-//                                          worsen, capS, capOverS)
+//   /tmp/rr raw.txt b=0.3 ...            : 값을 바꿔 그때 어떤 동작이 나왔을지 (band, b, D, tau, k, g, tout, H, cold, gain, gapS)
+//   ventexp=53                           : 보드의 VENT EXP 설정 (기록에 없으므로 보드 설정과 같게 넣는다, 기본 0)
 //   /tmp/rr raw.txt ... csv              : 기록마다 한 줄 (time,T,set,u%,v,P,boardWhy,replayWhy,replayWait)
 //   rise=30 set=30                       : 일출·일몰 보정 분 (변온관리 설정). 기록에 없으므로 보드 설정과 같게 넣는다 (기본 30/30)
 // 창은 기록된 실제 위치를 쓰므로 값을 바꾼 결과는 "그 순간 무엇을 했을지"다 (창이 달리 움직인 뒤까지는 아님).
@@ -41,7 +41,7 @@ static bool parse(const char* line, TempRec& r) {
         r.pos[i] = atol(f[6 + 4 * i]); r.home[i] = atol(f[7 + 4 * i]); r.limit[i] = atol(f[8 + 4 * i]);
         r.win[i] = (uint8_t)atoi(f[9 + 4 * i]);
     }
-    // 기록 모양 4의 판단 칸 (v, why, sinceS, P, Tnow, vAct, PAct, stepS). 옛 모양이면 쓰지 않는다
+    // 기록 모양 5의 판단 칸 (v, why, sinceS, P, Tnow, vent, Pact, uCmd). 옛 모양이면 쓰지 않는다
     r.alpha = (int16_t)lround(atof(f[14]) * 1000);
     r.b = (uint16_t)atol(f[15]);
     r.sigmaB = (uint16_t)atol(f[16]);
@@ -49,7 +49,7 @@ static bool parse(const char* line, TempRec& r) {
     r.d = (int16_t)lround(atof(f[18]) * 100);
     r.innov = (int16_t)lround(atof(f[19]) * 1000);
     r.q = (int16_t)lround(atof(f[20]) * 100);
-    r.uCmd = (uint16_t)lround(atof(f[21]) * 10);
+    r.uCmd = (uint16_t)lround(atof(f[21]) * 1000);
     r.flags = (uint8_t)atoi(f[22]);
     r.mode = (uint8_t)atoi(f[23]);
     return true;
@@ -67,16 +67,19 @@ int main(int argc, char** argv) {
         float v = (float)atof(eq + 1); std::string k(argv[i], eq - argv[i]);
         if (k == "rise") { riseMin = (int)v; continue; }
         if (k == "set") { setMin = (int)v; continue; }
-        changed = true;                                   // 보정 분은 보드 설정을 맞추는 것이라 바꾼 값으로 보지 않는다
+        if (k == "ventexp") { rp.ventExp = (int16_t)v; continue; }
+        changed = true;                                   // 보정 분과 VENT EXP는 보드 설정을 맞추는 것이라 바꾼 값으로 보지 않는다
         if (k == "band") rp.band = v;
-        else if (k == "predMin") rp.predMin = v;
-        else if (k == "openMin") rp.openMinS = v;
-        else if (k == "openMax") rp.openMaxS = v;
-        else if (k == "closeS") rp.closeS = v;
-        else if (k == "bend") rp.bend = v;
-        else if (k == "worsen") rp.worsen = v;
-        else if (k == "capS") rp.capMs = (uint32_t)(v * 1000);
-        else if (k == "capOverS") rp.capOverMs = (uint32_t)(v * 1000);
+        else if (k == "b") rp.mB = v;
+        else if (k == "D") rp.mDelayS = v;
+        else if (k == "tau") rp.mTauS = v;
+        else if (k == "k") rp.mK = v;
+        else if (k == "g") rp.mG = v;
+        else if (k == "tout") rp.tout = v;
+        else if (k == "H") rp.horizonMin = v;
+        else if (k == "cold") rp.coldW = v;
+        else if (k == "gain") rp.minGain = v;
+        else if (k == "gapS") rp.gapMs = (uint32_t)(v * 1000);
         else { fprintf(stderr, "unknown %s\n", argv[i]); return 1; }
     }
     FILE* f = fopen(argv[1], "r");
@@ -85,7 +88,7 @@ int main(int argc, char** argv) {
     while (fgets(line, sizeof line, f)) if (parse(line, r)) R.push_back(r);
     fclose(f);
     if (R.empty()) { fprintf(stderr, "no records (30 s record format, version %u)\n", (unsigned)TEMP_REC_VERSION); return 1; }
-    bool v4 = (R[0].mode >> 4) >= 4;
+    bool v4 = (R[0].mode >> 4) >= 5;   // 보드가 같은 규칙(모양 5)일 때만 보드 동작과 견준다
     rp.riseShiftMin = (uint16_t)riseMin;
     rp.setShiftMin = (uint16_t)setMin;
 
@@ -111,6 +114,8 @@ int main(int argc, char** argv) {
             v[i].eligible = a.win[i] & 1;
             v[i].posState = (PosState)((a.win[i] >> 1) & 3);
             v[i].pos = a.pos[i]; v[i].home = a.home[i]; v[i].limit = a.limit[i];
+            // 옛 기록에는 없다: 앞 기록과 위치가 다르면 움직이는 중으로 짐작한다
+            v[i].moving = v4 ? (a.win[i] & 32) != 0 : (k > 0 && R[k - 1].pos[i] != a.pos[i]);
         }
         Job jobs[2];
         TempRec b;
@@ -147,7 +152,7 @@ int main(int argc, char** argv) {
                        actB, actR, changed ? " (values changed)" : "", sameAct, n);
         else printf("  old record format (version %u): replay actions %u with the new rule\n", (unsigned)(R[0].mode >> 4), actR);
         printf("  %-16s %6s %6s\n", "reason", "board", "replay");
-        for (int w = 1; w < 14; w++) if (whyB[w] || whyR[w]) printf("  %-16s %6u %6u\n", trWhyName((uint8_t)w), whyB[w], whyR[w]);
+        for (int w = 1; w < 16; w++) if (whyB[w] || whyR[w]) printf("  %-16s %6u %6u\n", trWhyName((uint8_t)w), whyB[w], whyR[w]);
     }
     return 0;
 }

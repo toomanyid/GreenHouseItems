@@ -75,7 +75,7 @@ const FieldDef WIN_FIELDS[W_COUNT] = {
 };
 
 enum TempField : uint8_t {
-    T_SET, T_4, T_20, T_OFFSET, T_COUNT
+    T_SET, T_4, T_20, T_OFFSET, T_VENTEXP, T_COUNT
 };
 // 옛 온도제어의 항목(불감대, 판단 주기, 단계, 기울기 구간, 내다보기)은 2026-12-04에 뺐다 (값은 저장 모양에만 남음)
 const FieldDef TEMP_FIELDS[T_COUNT] = {
@@ -83,6 +83,7 @@ const FieldDef TEMP_FIELDS[T_COUNT] = {
     { "T AT 4MA",   -500, 500, 5, F_TEMP },
     { "T AT 20MA",  0, 1500, 5, F_TEMP },
     { "T OFFSET",   -50, 50, 1, F_OFFSET },
+    { "VENT EXP",   RANGE_VENTEXP_MIN, RANGE_VENTEXP_MAX, 1, F_NUM },   // 환기량 모양, 0 = 개도 그대로 (2026-12-22)
 };
 
 // 제품 구성 (2026-11-28). 기본 구성은 모두 없음/끔
@@ -165,6 +166,7 @@ const SetKey SET_KEYS[] = {
     { "t4",      ListKind::TEMP, T_4,       true,  "4mA 온도",         "온도 센서 4mA일 때 온도 (센서 환산)" },
     { "t20",     ListKind::TEMP, T_20,      true,  "20mA 온도",        "온도 센서 20mA일 때 온도 (센서 환산)" },
     { "offset",  ListKind::TEMP, T_OFFSET,  true,  "온도 보정",        "읽은 온도에 더하는 값" },
+    { "ventexp", ListKind::TEMP, T_VENTEXP, true,  "환기량 모양",      "개도에 대한 환기량 모양. 0은 개도 그대로, 양수는 조금 열어도 환기가 큼(53이면 개도 30%에 약 80%)" },
     { "rise",    ListKind::VAR,  V_RISE,    true,  "일출 +분",         "해 드는 때 = 계산한 일출 + 분. 아침(MOR) 시작" },
     { "sunset",  ListKind::VAR,  V_SET,     true,  "일몰 -분",         "밤 시작 = 계산한 일몰 - 분" },
     { "amvent",  ListKind::VAR,  V_AM,      true,  "오전 환기 +분",    "오전 환기 시각 = 해 드는 때 + 분" },
@@ -971,11 +973,11 @@ void Ui::statsTick(uint32_t now) {
         else if (_st.temp.mode == TEMP_MODE_VAR) strcpy(mode, "변온관리 (시계 없음: 설정 온도로)");
         else strcpy(mode, "자동");
         int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
-                 "속도 %s도/분, 3분 뒤 %s도%s%s\n기록 %lu건 (30초)",
+                 "속도 %s도/분, 그대로 두면 12분 뒤 %s도%s%s\n기록 %lu건 (30초)",
                  PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, mode,
                  _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused && _st.temp.vtStage == (uint8_t)VtStage::NONE ? " (메뉴)" : "",
                  tt, st, p1, p2, vel, pr, (f & 8) ? ", 밤" : "",
-                 (_st.temp.why >> 8) & 1 ? ", 연 뒤 기다림" : ((_st.temp.why >> 8) & 2 ? ", 닫은 뒤 기다림" : ""),
+                 (_st.temp.why >> 8) & 1 ? ", 창이 선 뒤 기다림" : ((_st.temp.why >> 8) & 2 ? ", 창 움직이는 중" : ""),
                  (unsigned long)Store::rawCount());
         // 오늘 해 (보정), 변온관리면 환기 예정과 상태
         VtDay sd;
@@ -1159,9 +1161,9 @@ bool Ui::command(const char* line, Out& o) {
         if (n > cnt) n = cnt;
         o.printf("[raw] %lu of %lu records (30 s each, flash, version %u)\n", (unsigned long)n, (unsigned long)cnt,
                       (unsigned)TEMP_REC_VERSION);
-        // 기록 모양 4 (2026-12-20): 판단 칸은 v(속도), why(이유|기다림<<8), sinceS(마지막 동작 뒤 초), P(예측), Tnow(30초 평균),
-        // vAct, PAct(마지막 동작 때 v, P), stepS(여닫은 초)
-        o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,v,why,sinceS,P,Tnow,vAct,PAct,stepS,flags,mode");
+        // 기록 모양 5 (2026-12-22 모형 예측): 판단 칸은 v(속도), why(이유|기다림<<8: 1 선 뒤, 2 움직이는 중), sinceS(마지막 동작 뒤 초),
+        // P(그대로 두면 12분 뒤), Tnow(30초 평균), vent(지금 환기량 0~1), Pact(고른 환기량으로 12분 뒤), uCmd(마지막 목표 환기량 0~1)
+        o.println("time,ms,dtMs,T,u,set,pos1,home1,limit1,w1,pos2,home2,limit2,w2,v,why,sinceS,P,Tnow,vent,Pact,uCmd,flags,mode");
         DumpCtx ctx = { this, &o };
         Store::rawEach(n, [](const TempRec& r, void* c) {
             const Ui* ui = ((DumpCtx*)c)->ui;
@@ -1177,7 +1179,7 @@ bool Ui::command(const char* line, Out& o) {
             printFixed(o, r.d, 100);       o.printf(",");
             printFixed(o, r.innov, 1000);  o.printf(",");
             printFixed(o, r.q, 100);       o.printf(",");
-            printFixed(o, r.uCmd, 10);
+            printFixed(o, r.uCmd, 1000);
             o.printf(",%u,%u\n", (unsigned)r.flags, (unsigned)r.mode);
         }, &ctx);
         o.println("[raw] end");
@@ -1374,7 +1376,7 @@ void Ui::cmdSet(const char* arg, Out& o) {
     Settings tmp = _s;
     setFieldOf(r.list, r.win, tmp, r.idx, v);
     bool valid = r.list == ListKind::VAR ? SettingsRules::validVar(tmp.vt)
-               : (r.list == ListKind::TEMP ? SettingsRules::validTemp(tmp.temp) : true);
+               : (r.list == ListKind::TEMP ? SettingsRules::validTemp(tmp.temp) && SettingsRules::validVentExp(tmp.ventExp) : true);
     if (!valid) {
         o.println("바꾸지 않음: 다른 설정과 맞지 않습니다.");
         setHelp(r, o);
@@ -2365,6 +2367,7 @@ int32_t Ui::getFieldOf(ListKind k, uint8_t win, const Settings& s, uint8_t i) co
         case T_SET: return t.setT;
         case T_4: return t.t4;
         case T_20: return t.t20;
+        case T_VENTEXP: return s.ventExp;
         default: return t.offset;
         }
     }
@@ -2433,6 +2436,7 @@ void Ui::setFieldOf(ListKind k, uint8_t win, Settings& s, uint8_t i, int32_t v) 
         case T_SET: t.setT = (int16_t)v; break;
         case T_4: t.t4 = (int16_t)v; break;
         case T_20: t.t20 = (int16_t)v; break;
+        case T_VENTEXP: s.ventExp = (int16_t)v; break;
         default: t.offset = (int16_t)v; break;
         }
         return;
@@ -2584,7 +2588,7 @@ void Ui::saveField(uint32_t now) {
             return;
         }
     } else if (_list == ListKind::TEMP || _list == ListKind::HW) {
-        if (!SettingsRules::validTemp(tmp.temp)) {
+        if (!SettingsRules::validTemp(tmp.temp) || !SettingsRules::validVentExp(tmp.ventExp)) {
             _snd.play(Snd::ERROR_BEEP);
             message("NOT SAVED", "OUT OF RANGE", now, false, Level::EDIT);
             return;
@@ -2952,15 +2956,15 @@ void Ui::drawMenu() {
             Fmt::amps(d, w.overloadDnMa);
             snprintf(l1, sizeof(l1), "%s ^%s v%s", m, u, d);
         } else if (_page == 4) {
-            // 마지막 동작 (2026-12-20): "WHY 7 STEP 7.5s", 기다림 O(연 뒤) C(닫은 뒤), 밤이면 N
+            // 마지막 동작 (2026-12-22): "W14 40.0% G" 이유 번호, 목표 환기량, G 선 뒤 기다림, M 움직이는 중, 밤이면 N
             header(l0, "DIAG MOVE", 5, pages);
             char s[10];
             fmtFixed(s, sizeof(s), _st.temp.step, 10, false);
             uint8_t w = (uint8_t)(_st.temp.why >> 8);
-            snprintf(l1, sizeof(l1), "W%u %ss%s%s", (unsigned)(_st.temp.why & 0xFF), s,
-                     (w & 1) ? " O" : ((w & 2) ? " C" : ""), (_st.temp.flags & 8) ? " N" : "");
+            snprintf(l1, sizeof(l1), "W%u %s%%%s%s", (unsigned)(_st.temp.why & 0xFF), s,
+                     (w & 1) ? " G" : ((w & 2) ? " M" : ""), (_st.temp.flags & 8) ? " N" : "");
         } else {
-            // 속도와 예측 (2026-12-20): "V+0.123 P25.68", 6분 모이기 전은 -
+            // 속도와 예측 (2026-12-22): "V+0.123 P25.68", P는 그대로 두면 12분 뒤, 6분 모이기 전은 -
             header(l0, "DIAG TEMP", 4, pages);
             char v[10], p[10];
             bool rdy = _st.temp.flags & 1;

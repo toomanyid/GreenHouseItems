@@ -197,7 +197,7 @@ static void test_flow() {
     r.tempUa = 13600;                                         // 30도
     r.d.alert(aut, r.now);
     r.run(150000);
-    CHECK(r.next("판단 열기: W1,W2 이동,", "목표 25.0도, 속도") && r.next("시도: 온도제어"));   // 2026-12-20 "반응 보고 다시"
+    CHECK(r.next("판단 예측 열기: W1,W2 이동,", "목표 25.0도, 속도") && r.next("시도: 온도제어"));   // 2026-12-22 "모형 예측"
     r.mark("온도 센서 끊김, 돌아옴");
     r.tempUa = 0;
     r.run(5000);

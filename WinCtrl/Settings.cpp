@@ -62,6 +62,7 @@ void defaults(Settings& s) {
     s.relayUse   = false;     // 기본 구성은 MC 없음 (2026-11-28)
     s.basicAcked = false;
     defaultsVar(s.vt);
+    s.ventExp    = 0;         // 개도 그대로 (2026-12-22)
 }
 
 bool fillModelDefaults(WindowSettings& w, Model m) {
@@ -134,8 +135,10 @@ bool validVar(const VarTempSettings& v) {
     return tempOk(v.amEarly) && tempOk(v.dayT) && tempOk(v.eveT) && tempOk(v.minT);
 }
 
+bool validVentExp(int16_t e) { return e >= RANGE_VENTEXP_MIN && e <= RANGE_VENTEXP_MAX; }
+
 bool valid(const Settings& s) {
-    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp) && validVar(s.vt);
+    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp) && validVar(s.vt) && validVentExp(s.ventExp);
 }
 
 // ------------------------------------------------------------
@@ -166,6 +169,17 @@ struct SettingsV5 {                 // 2026-12-06 ~ 2026-12-09
     bool             relayUse;
     bool             basicAcked;
     VarTempSettings  vt;            // 5, 6 같은 모양
+};
+
+struct SettingsV6 {                 // 2026-12-10 ~ 2026-12-21
+    uint16_t         version;
+    WindowSettings   win[2];        // 6, 7 같은 모양
+    TempSettings     temp;
+    bool             clickSound;
+    bool             alarmSound;
+    bool             relayUse;
+    bool             basicAcked;
+    VarTempSettings  vt;
 };
 
 struct SettingsV3 {                 // 2026-11-22 ~ 2026-11-27
@@ -231,8 +245,21 @@ void win5to6(const WindowSettingsV5& o, WindowSettings& w) {
     w.driftDn = 0;
 }
 
-void v5to6(const SettingsV5& o, Settings& s) {
+void v6to7(const SettingsV6& o, Settings& s) {
     defaults(s);
+    s.win[0] = o.win[0];
+    s.win[1] = o.win[1];
+    s.temp = o.temp;
+    s.clickSound = o.clickSound;
+    s.alarmSound = o.alarmSound;
+    s.relayUse = o.relayUse;
+    s.basicAcked = o.basicAcked;
+    s.vt = o.vt;
+    s.ventExp = 0;
+}
+
+void v5to6(const SettingsV5& o, SettingsV6& s) {
+    s.version = 6;
     win5to6(o.win[0], s.win[0]);
     win5to6(o.win[1], s.win[1]);
     s.temp = o.temp;
@@ -245,7 +272,8 @@ void v5to6(const SettingsV5& o, Settings& s) {
 }  // namespace
 
 static_assert(sizeof(Settings) <= SETTINGS_RAW_MAX && sizeof(SettingsV3) <= SETTINGS_RAW_MAX
-              && sizeof(SettingsV4) <= SETTINGS_RAW_MAX && sizeof(SettingsV5) <= SETTINGS_RAW_MAX,
+              && sizeof(SettingsV4) <= SETTINGS_RAW_MAX && sizeof(SettingsV5) <= SETTINGS_RAW_MAX
+              && sizeof(SettingsV6) <= SETTINGS_RAW_MAX,
               "SETTINGS_RAW_MAX를 늘린다");
 
 LoadResult load(const void* raw, size_t n, Settings& out) {
@@ -256,18 +284,27 @@ LoadResult load(const void* raw, size_t n, Settings& out) {
     if (ver == SETTINGS_VERSION) {
         if (n != sizeof(Settings)) return LOAD_NONE;
         memcpy(&s, raw, sizeof(s));
+    } else if (ver == 6) {
+        if (n != sizeof(SettingsV6)) return LOAD_NONE;
+        SettingsV6 o;
+        memcpy(&o, raw, sizeof(o));
+        v6to7(o, s);
     } else if (ver == 5) {
         if (n != sizeof(SettingsV5)) return LOAD_NONE;
         SettingsV5 o;
         memcpy(&o, raw, sizeof(o));
-        v5to6(o, s);
+        SettingsV6 m6;
+        v5to6(o, m6);
+        v6to7(m6, s);
     } else if (ver == 4) {
         if (n != sizeof(SettingsV4)) return LOAD_NONE;
         SettingsV4 o;
         memcpy(&o, raw, sizeof(o));
         SettingsV5 m5;
         v4to5(o, m5);
-        v5to6(m5, s);
+        SettingsV6 m6;
+        v5to6(m5, m6);
+        v6to7(m6, s);
     } else if (ver == 3) {
         if (n != sizeof(SettingsV3)) return LOAD_NONE;
         SettingsV3 o;
@@ -276,8 +313,10 @@ LoadResult load(const void* raw, size_t n, Settings& out) {
         v3to4(o, m);
         SettingsV5 m5;
         v4to5(m, m5);
-        v5to6(m5, s);
-        // 다음 버전이 생기면: 6 → 7을 여기와 위에 이어 부른다
+        SettingsV6 m6;
+        v5to6(m5, m6);
+        v6to7(m6, s);
+        // 다음 버전이 생기면: 7 → 8을 여기와 위에 이어 부른다
     } else {
         return LOAD_NONE;            // 2 이하, 또는 이 펌웨어보다 새 버전
     }

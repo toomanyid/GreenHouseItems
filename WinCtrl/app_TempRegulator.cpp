@@ -7,10 +7,25 @@ static_assert(sizeof(TempRec) == 64, "TempRec은 64바이트");
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+namespace Vent {
+float of(float p, int16_t ventExp) {
+    p = clampf(p, 0, 1);
+    float k = ventExp / 10.0f;
+    if (fabsf(k) < 1e-6f) return p;
+    return (1 - expf(-k * p)) / (1 - expf(-k));
+}
+float openingOf(float vent, int16_t ventExp) {
+    vent = clampf(vent, 0, 1);
+    float k = ventExp / 10.0f;
+    if (fabsf(k) < 1e-6f) return vent;
+    return clampf(-logf(1 - vent * (1 - expf(-k))) / k, 0, 1);
+}
+}
+
 const char* trWhyName(uint8_t w) {
     static const char* const N[] = { "없음", "home까지 닫기", "닫기", "닫기(반응)", "닫기(나빠짐)", "닫기(상한)",
                                      "열기", "열기(반응)", "열기(나빠짐)", "열기(상한)", "다 닫기", "밤 닫기",
-                                     "해 지기 전 낮춤", "긴급 닫기" };
+                                     "해 지기 전 낮춤", "긴급", "예측 열기", "예측 닫기" };
     return w < sizeof(N) / sizeof(N[0]) ? N[w] : "?";
 }
 
@@ -18,8 +33,10 @@ void TempRegulator::begin(const TmParams& ep, const TrParams& rp) {
     _ep = ep; _r = rp;
     if (_r.slopeN > HIST_N) _r.slopeN = HIST_N;
     _rawN = 0; _sumT = _sumU = 0; _n = 0; _histN = 0; _estStarted = false;
-    _tNow = _vel = _pred = 0;
-    _wOpen = _wClose = false; _acted = false; _actMs = 0; _vAct = _pAct = _stepAct = 0;
+    _tNow = _vel = _pred = _predAct = 0;
+    _uhN = 0; _uNow = _mTm = _mUe = 0; _mInit = false;
+    _wasMoving = _moving = false; _idleMs = 0; _idleKnown = false;
+    _acted = false; _actMs = 0; _uCmd = 0; _gapWait = false;
     _why = TrWhy::NONE;
     for (uint8_t i = 0; i < 2; i++) { _sentTgt[i] = -2; _sentMs[i] = 0; }
     _sunsetDay = 0xFFFFFFFF; _night = false;
@@ -29,6 +46,10 @@ void TempRegulator::begin(const TmParams& ep, const TrParams& rp) {
 float TempRegulator::openingOf(const WinView& w) const {
     if (w.posState != PosState::VALID || w.limit <= w.home) return 0;
     return clampf((float)(w.pos - w.home) / (float)(w.limit - w.home), 0, 1);
+}
+
+float TempRegulator::ventOfWin(const WinView& w) const {
+    return Vent::of(openingOf(w), _r.ventExp);
 }
 
 uint8_t TempRegulator::tick(uint32_t now, uint32_t clockS, bool valid, int16_t temp, bool paused,
@@ -96,7 +117,7 @@ float TempRegulator::slope() const {
 uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, float Tm, float uAvg, bool paused,
                               const WinView v[2], Job jobs[2]) {
     if (dtMs > 65535) dtMs = 65535;                    // 기록 칸 크기 (다시 돌릴 때와 같게)
-    if (dtMs > _r.estMs + _r.estMs / 2) _histN = 0;    // 센서가 끊겼다 돌아옴: 처음부터 6분 모은다
+    if (dtMs > _r.estMs + _r.estMs / 2) { _histN = 0; _mInit = false; }   // 센서가 끊겼다 돌아옴: 처음부터 6분 모은다
     for (uint8_t i = HIST_N - 1; i > 0; i--) _hist[i] = _hist[i - 1];
     _hist[0] = Tm;
     if (_histN < HIST_N) _histN++;
@@ -104,10 +125,20 @@ uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, floa
     float s = 0;
     for (uint8_t i = 0; i < k3; i++) s += _hist[i];
     _tNow = s / k3;
-    if (ready()) { _vel = slope(); _pred = _tNow + _vel * _r.predMin; }
-    else { _vel = 0; _pred = _tNow; }
+    _vel = ready() ? slope() : 0;
+    _uNow = 0.5f * (ventOfWin(v[0]) + ventOfWin(v[1]));
+    observe(Tm, _uNow);
+    _pred = _predAct = 0;
+    if (ready()) { fillSun(clockS); cost(clockS, _uNow, &_pred); _predAct = _pred; }
+
+    // 움직임: 선 때를 기억한다 (선 뒤 기다림)
+    _moving = false;
+    for (uint8_t i = 0; i < 2; i++) if (v[i].eligible && v[i].moving) _moving = true;
+    if (_wasMoving && !_moving) { _idleMs = now; _idleKnown = true; }
+    _wasMoving = _moving;
 
     _why = TrWhy::NONE;
+    _gapWait = false;
     uint8_t n = 0;
     bool emg = false;
     if (!paused) {
@@ -119,12 +150,65 @@ uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, floa
     return n;
 }
 
-uint16_t TempRegulator::nextDecisionS(uint32_t now) const {
-    if ((_wOpen || _wClose) && _acted) {
-        uint32_t cap = (_wOpen && _tNow > _set + _r.band) ? _r.capOverMs : _r.capMs;
-        uint32_t gone = now - _actMs;
-        if (gone < cap) return (uint16_t)((cap - gone + 999) / 1000);
+// 모형 상태: 지난 환기량을 쌓고, 덩어리 온도와 창 효과를 이어 간다
+void TempRegulator::observe(float T, float u) {
+    for (uint8_t i = UH_N - 1; i > 0; i--) _uh[i] = _uh[i - 1];
+    _uh[0] = u;
+    if (_uhN < UH_N) _uhN++;
+    const float dt = _r.estMs / 1000.0f;
+    if (!_mInit) {
+        _mTm = T;
+        if (_uhN == 1) _mUe = u;
+        _mInit = true;
+        return;
     }
+    int dC = (int)lroundf(_r.mDelayS / dt);
+    if (dC > _uhN - 1) dC = _uhN - 1;
+    _mTm += _r.mK / _r.mMass * dt / 60.0f * (T - _mTm);
+    _mUe += (_uh[dC] - _mUe) * (1 - expf(-dt / _r.mTauS));
+}
+
+void TempRegulator::fillSun(uint32_t clockS) {
+    const float dt = _r.estMs / 1000.0f;
+    int N = (int)lroundf(_r.horizonMin * 60 / dt);
+    if (N < 1) N = 1;
+    if (N > SUN_N) N = SUN_N;
+    for (int j = 0; j < N; j++)
+        _sunF[j] = clockS ? Sun::pattern(clockS + (uint32_t)(j * dt), _ep.latDeg, _ep.lonDeg, _ep.tzH) : 0;
+    _sunFN = (uint8_t)N;
+}
+
+// 지금부터 환기량을 uNew로 두면 예측 칸마다 설정 ± 불감대 밖 거리²(추운 쪽 ×coldW)의 평균. tEnd: 끝의 예측 온도
+// 이미 한 동작 중 아직 효과가 시작되지 않은 것(늦음 D 안의 지난 환기량)은 기록대로 들어간다
+float TempRegulator::cost(uint32_t clockS, float uNew, float* tEnd) const {
+    (void)clockS;                                            // 해는 fillSun이 채워 둔다
+    const float dt = _r.estMs / 1000.0f;
+    int N = _sunFN;
+    if (N < 1) return 0;
+    int dC = (int)lroundf(_r.mDelayS / dt);
+    float fa = 1 - expf(-dt / _r.mTauS), km = _r.mK / _r.mMass * dt / 60.0f;
+    float T = _tNow, tm = _mTm, e = _mUe, To = _r.tout;
+    float loss0 = (_r.mUA + _r.mB * e) * (T - To) + _r.mK * (T - tm);
+    float q0 = _vel + loss0;
+    float S0 = _sunF[0];
+    float L = _set - _r.band, H = _set + _r.band, c = 0;
+    for (int j = 0; j < N; j++) {
+        float S = _sunF[j];                                  // 맑은 날 해
+        float dT = q0 + _r.mG * (S - S0) - (_r.mUA + _r.mB * e) * (T - To) - _r.mK * (T - tm);
+        tm += km * (T - tm);
+        T += dT * dt / 60.0f;
+        int m = dC - j;
+        float uD = m >= 0 ? _uh[m < _uhN ? m : _uhN - 1] : uNew;
+        e += (uD - e) * fa;
+        float x = T > H ? T - H : (T < L ? (L - T) * _r.coldW : 0);
+        c += x * x;
+    }
+    if (tEnd) *tEnd = T;
+    return c / N;
+}
+
+uint16_t TempRegulator::nextDecisionS(uint32_t now) const {
+    if (_idleKnown && now - _idleMs < _r.gapMs) return (uint16_t)((_r.gapMs - (now - _idleMs) + 999) / 1000);
     uint32_t gone = now - _lastEstMs;
     return gone >= _r.estMs ? 0 : (uint16_t)((_r.estMs - gone + 999) / 1000);
 }
@@ -160,10 +244,9 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, bool emg, const Win
         float S = sunNow(clockS);
         if (S <= 0) {
             _night = true;
-            _wOpen = _wClose = false;
             for (uint8_t i = 0; i < 2; i++)
                 if (v[i].eligible && v[i].posState != PosState::CLOSED) n = put(now, i, JobType::CLOSE, -1, jobs, n);
-            if (n) _why = TrWhy::NIGHT;
+            if (n) { _why = TrWhy::NIGHT; _acted = true; _actMs = now; _uCmd = 0; }
             return n;
         }
         _night = false;
@@ -176,76 +259,58 @@ uint8_t TempRegulator::decide(uint32_t now, uint32_t clockS, bool emg, const Win
     } else {
         _night = false;
     }
-    cs_t maxPos[2];
-    for (uint8_t i = 0; i < 2; i++) maxPos[i] = (cs_t)lroundf(v[i].home + uMax * (v[i].limit - v[i].home));
-    if (uMax < 1) {
-        for (uint8_t i = 0; i < 2; i++)
-            if (v[i].eligible && v[i].posState == PosState::VALID && v[i].pos > maxPos[i] + 30)
-                n = put(now, i, JobType::MOVE, maxPos[i], jobs, n);
-        if (n) {
-            _why = TrWhy::SUNSET;
-            _wClose = true; _wOpen = false;
-            _acted = true; _actMs = now; _vAct = _vel; _pAct = _pred; _stepAct = 0;
-            return n;
-        }
-    }
-
+    if (_moving) return 0;                                          // 창이 움직이는 중: 다 선 뒤 판단
     if (!ready()) return 0;
-    const float L = _set - _r.band, H = _set + _r.band;
-    TrWhy why = TrWhy::NONE;
-    bool closing = false;
-    float step = 0;
+    const float L = _set - _r.band;
 
     if (any && _tNow < L) {                                         // ① home까지
         for (uint8_t i = 0; i < 2; i++) if (open[i]) n = put(now, i, JobType::MOVE, v[i].home, jobs, n);
-        why = TrWhy::HOME; closing = true;
-    } else if (any && _pred < L) {                                  // ② 닫기
-        if (!_wClose) why = emg ? TrWhy::EMERGENCY : TrWhy::CLOSE;
-        else if (emg) why = TrWhy::EMERGENCY;
-        else if (_vel - _vAct >= _r.bend) why = TrWhy::CLOSE_REACT;
-        else if (_pred < _pAct - _r.worsen) why = TrWhy::CLOSE_WORSE;
-        else if (now - _actMs >= _r.capMs) why = TrWhy::CLOSE_CAP;
-        else return 0;
-        step = _r.closeS;
-        for (uint8_t i = 0; i < 2; i++) {
-            if (!open[i]) continue;
-            cs_t t = v[i].home;
-            if (v[i].posState == PosState::VALID) {
-                t = v[i].pos - (cs_t)lroundf(_r.closeS * 100);
-                if (t < v[i].home) t = v[i].home;
-            }
-            n = put(now, i, JobType::MOVE, t, jobs, n);
-        }
-        closing = true;
-    } else if (_tNow >= _set && _pred > H && _vel >= -1e-4f) {          // ③ 열기 (-1e-4: 같은 값이 이어질 때 계산 끝자리)
-        if (!_wOpen) why = TrWhy::OPEN;
-        else if (_vAct - _vel >= _r.bend) why = TrWhy::OPEN_REACT;
-        else if (_pred > _pAct + _r.worsen) why = TrWhy::OPEN_WORSE;
-        else if (now - _actMs >= (_tNow > H ? _r.capOverMs : _r.capMs)) why = TrWhy::OPEN_CAP;
-        else return 0;
-        step = clampf(_r.openMinS * _vel / _r.openRefV, _r.openMinS, _r.openMaxS);
-        for (uint8_t i = 0; i < 2; i++) {
-            const WinView& w = v[i];
-            if (!w.eligible) continue;
-            cs_t base = (w.posState == PosState::VALID && w.pos > w.home) ? w.pos : w.home;
-            cs_t t = base + (cs_t)lroundf(step * 100);
-            if (t > maxPos[i]) t = maxPos[i];
-            if (w.posState == PosState::VALID && t <= w.pos + 30) continue;     // 이미 최대
-            n = put(now, i, JobType::MOVE, t, jobs, n);
-        }
-    } else if (!any && _tNow < L) {                                 // ④ 다 닫기
+        if (n) { _why = TrWhy::HOME; _acted = true; _actMs = now; _uCmd = 0; }
+        return n;
+    }
+    if (!any && _tNow < L) {                                        // ② 다 닫기
         for (uint8_t i = 0; i < 2; i++)
             if (v[i].eligible && v[i].posState == PosState::VALID) n = put(now, i, JobType::CLOSE, -1, jobs, n);
-        if (n) _why = TrWhy::FULL_CLOSE;
+        if (n) { _why = TrWhy::FULL_CLOSE; _acted = true; _actMs = now; _uCmd = 0; }
         return n;
-    } else {
-        return 0;
+    }
+    if (!emg && _idleKnown && now - _idleMs < _r.gapMs) { _gapWait = true; return 0; }   // 선 뒤 기다림
+
+    cs_t maxPos[2];
+    for (uint8_t i = 0; i < 2; i++) maxPos[i] = (cs_t)lroundf(v[i].home + uMax * (v[i].limit - v[i].home));
+    if (uMax < 1) {                                                 // 해 지기 전: 최대 개도로 낮춤
+        for (uint8_t i = 0; i < 2; i++)
+            if (v[i].eligible && v[i].posState == PosState::VALID && v[i].pos > maxPos[i] + 30)
+                n = put(now, i, JobType::MOVE, maxPos[i], jobs, n);
+        if (n) { _why = TrWhy::SUNSET; _acted = true; _actMs = now; _uCmd = Vent::of(uMax, _r.ventExp); return n; }
+    }
+
+    // ③ 모형 예측: 후보 환기량마다 앞으로의 비용
+    static const float DU[] = { -0.30f, -0.20f, -0.10f, -0.05f, 0.05f, 0.10f, 0.20f, 0.30f };
+    const float vMax = Vent::of(uMax, _r.ventExp);
+    float u = _uNow;
+    float keep = cost(clockS, u, nullptr), best = keep, bu = u, bEnd = _pred;
+    for (float du : DU) {
+        float un = clampf(u + du, 0, vMax);
+        if (fabsf(un - u) < _r.minDu) continue;
+        float end;
+        float c = cost(clockS, un, &end);
+        if (c < best) { best = c; bu = un; bEnd = end; }
+    }
+    if (bu == u || keep - best <= _r.minGain) return 0;
+    float p = Vent::openingOf(bu, _r.ventExp);
+    for (uint8_t i = 0; i < 2; i++) {
+        const WinView& w = v[i];
+        if (!w.eligible) continue;
+        cs_t t = bu < 0.001f ? w.home : (cs_t)lroundf(w.home + p * (w.limit - w.home));
+        if (t > maxPos[i]) t = maxPos[i];
+        if (t < w.home) t = w.home;
+        if (w.posState == PosState::VALID && (t - w.pos <= 30 && w.pos - t <= 30)) continue;   // 이미 거기
+        n = put(now, i, JobType::MOVE, t, jobs, n);
     }
     if (!n) return 0;
-    _why = why;
-    _acted = true; _actMs = now; _vAct = _vel; _pAct = _pred; _stepAct = step;
-    if (closing) { _wClose = true; _wOpen = false; }
-    else { _wOpen = true; _wClose = false; }
+    _why = emg && bu < u ? TrWhy::EMERGENCY : (bu > u ? TrWhy::PRED_OPEN : TrWhy::PRED_CLOSE);
+    _acted = true; _actMs = now; _uCmd = bu; _predAct = bEnd;
     return n;
 }
 
@@ -265,20 +330,20 @@ void TempRegulator::fillRec(uint32_t now, uint32_t clockS, float Tm, float uAvg,
     r.setT = _setT10;
     for (uint8_t i = 0; i < 2; i++) {
         r.pos[i] = v[i].pos; r.home[i] = v[i].home; r.limit[i] = v[i].limit;
-        r.win[i] = (uint8_t)((v[i].eligible ? 1 : 0) | (((uint8_t)v[i].posState & 3) << 1));
+        r.win[i] = (uint8_t)((v[i].eligible ? 1 : 0) | (((uint8_t)v[i].posState & 3) << 1) | (v[i].moving ? 32 : 0));
     }
     for (uint8_t k = 0; k < n; k++) {
         uint8_t w = jobs[k].window & 1;
         r.win[w] |= jobs[k].type == JobType::CLOSE ? 16 : 8;
     }
     r.alpha = s16(_vel * 1000);
-    r.b = (uint16_t)((uint8_t)_why | (((_wOpen ? 1 : 0) | (_wClose ? 2 : 0)) << 8));
+    r.b = (uint16_t)((uint8_t)_why | (((_gapWait ? 1 : 0) | (_moving ? 2 : 0)) << 8));
     r.sigmaB = _acted ? u16((now - _actMs) / 1000.0f) : 65535;
     r.beta = s16(_pred * 100);
     r.d = s16(_tNow * 100);
-    r.innov = s16(_vAct * 1000);
-    r.q = s16(_pAct * 100);
-    r.uCmd = u16(_stepAct * 10);
+    r.innov = s16(_uNow * 1000);
+    r.q = s16(_predAct * 100);
+    r.uCmd = u16(_uCmd * 1000);
     r.flags = (uint8_t)((ready() ? 1 : 0) | (_night ? 8 : 0) | (emergency ? 16 : 0) | (clockS ? 32 : 0)
                         | (n ? 64 : 0) | (paused ? 128 : 0));
     r.mode = (uint8_t)(TEMP_STEP_VERSION << 4);

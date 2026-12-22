@@ -186,11 +186,11 @@ void format(const ActEvent& e, char* out, size_t n) {
                       Temp(v[1]).s);
         return;
     case Act::DECIDE:
-        // 2026-12-20 "반응 보고 다시": 이유, 지금 온도, 목표, 속도, 3분 뒤 예측, 지금 개도, 여닫은 초
-        snprintf(out, n, "판단 %s:%s%s%s%s %s도 목표 %s도, 속도 %s도/분, 예측 %s도, 개도 %s%%%s%s%s", trWhyName(e.a),
+        // 2026-12-22 "모형 예측": 이유, 지금 온도, 목표, 속도, 그대로 두면 12분 뒤, 지금 환기량 → 목표 환기량
+        snprintf(out, n, "판단 %s:%s%s%s%s %s도 목표 %s도, 속도 %s도/분, 그대로면 12분 뒤 %s도, 환기량 %s%% -> %s%%", trWhyName(e.a),
                  e.b ? " " : "", e.b ? both(e.b) : "", e.b ? " 이동," : "",
                  e.c ? (e.c == 3 ? " W1,W2 닫기," : (e.c == 1 ? " W1 닫기," : " W2 닫기,")) : "", Num(v[0], 100).s, Num(v[1], 10).s,
-                 Num(v[2], 1000).s, Num(v[3], 100).s, Num(v[4], 10).s, v[5] ? ", " : "", v[5] ? Num(v[5], 10).s : "", v[5] ? "초" : "");
+                 Num(v[2], 1000).s, Num(v[3], 100).s, Num(v[4], 10).s, Num(v[5], 10).s);
         return;
     case Act::TFLAGS: {
         char a[64], b[64];

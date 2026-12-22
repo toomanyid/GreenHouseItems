@@ -1,5 +1,6 @@
 // 하우스 모형 온도제어 시뮬레이터 (새 온도제어 사양 6절, 2026-12-03). 펌웨어에 들어가지 않는다.
-// 2026-12-20부터 펌웨어 제어기는 "반응 보고 다시"(하우스 모형을 쓰지 않음). 아래 수치는 그 전 제어기의 기록이다.
+// 2026-12-20부터 펌웨어 제어기는 "반응 보고 다시", 2026-12-22(01.09)부터 "모형 예측". 아래 수치는 그 전 제어기의 기록이다.
+// 01.09를 정한 비교는 test/sim/gh_compare.cpp (기록에서 구한 하우스, 9일)
 // 새 규칙을 정한 시뮬은 12/19, 12/20 기록 다시 돌리기(지연 무작위)였고, 이 파일은 그 규칙을 시나리오로 돌려 보는 데 쓴다.
 //   g++ -std=c++11 -O2 -I. test/sim/house_model.cpp app_TempRegulator.cpp app_TempEstimator.cpp Sun.cpp Clock.cpp -o /tmp/hm && /tmp/hm
 //   /tmp/hm csv 4 1 > out.csv   : 시나리오 4, 씨앗 1의 30초 기록 (그래프용)
@@ -78,12 +79,11 @@ struct NewCtl {
     void begin(const Scenario& s, double gamma) {
         TmParams ep; TrParams rp;
         (void)gamma;
-        // 시험용: 환경 변수로 값 바꾸기 (예: P_bend=0.05). 2026-12-20부터 "반응 보고 다시"
+        // 시험용: 환경 변수로 값 바꾸기 (예: P_mB=0.3). 2026-12-22부터 "모형 예측"
 #define ENVF(st, f) if (getenv("P_" #f)) st.f = (float)atof(getenv("P_" #f));
-        ENVF(rp, band) ENVF(rp, predMin) ENVF(rp, openMinS) ENVF(rp, openMaxS) ENVF(rp, closeS) ENVF(rp, bend)
-        ENVF(rp, worsen) ENVF(rp, emgDrop)
-        if (getenv("P_capS")) rp.capMs = (uint32_t)(atof(getenv("P_capS")) * 1000);
-        if (getenv("P_capOverS")) rp.capOverMs = (uint32_t)(atof(getenv("P_capOverS")) * 1000);
+        ENVF(rp, band) ENVF(rp, mB) ENVF(rp, mDelayS) ENVF(rp, mTauS) ENVF(rp, mK) ENVF(rp, mG) ENVF(rp, tout)
+        ENVF(rp, horizonMin) ENVF(rp, coldW) ENVF(rp, minGain) ENVF(rp, emgDrop)
+        if (getenv("P_gapS")) rp.gapMs = (uint32_t)(atof(getenv("P_gapS")) * 1000);
         r.setSetpoint((int16_t)lround(s.Tset * 10));
         r.begin(ep, rp);
     }
@@ -105,7 +105,7 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
     Ctl ctl; ctl.begin(sc, sc.gamma);
     TempRegulator::WinView v[2];
     cs_t tgt[2];
-    for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::CLOSED; v[i].pos = 0; v[i].home = 1000; v[i].limit = 15000; tgt[i] = 0; }
+    for (int i = 0; i < 2; i++) { v[i].eligible = true; v[i].posState = PosState::CLOSED; v[i].pos = 0; v[i].home = 1000; v[i].limit = 15000; v[i].moving = false; tgt[i] = 0; }
     const uint32_t t0 = Clock::toSeconds(sc.start);
     const uint32_t total = sc.days * 86400u;
     double C = 1.0, UA = 0.02;
@@ -154,6 +154,7 @@ Res run(const Scenario& sc, unsigned seed, FILE* csv) {
             else if (p > tgt[i]) p = p - 100 < tgt[i] ? tgt[i] : p - 100;
             if (p == 0 && tgt[i] == 0) v[i].posState = PosState::CLOSED;
             else v[i].posState = PosState::VALID;
+            v[i].moving = p != tgt[i];
             uPhys += p <= v[i].home ? 0 : (double)(p - v[i].home) / (v[i].limit - v[i].home);
         }
         uPhys /= 2;

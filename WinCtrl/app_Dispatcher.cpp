@@ -22,6 +22,7 @@ void Dispatcher::begin(Model model, const Settings& s, uint32_t now) {
     _temp.begin(TmParams(), TrParams());
     _temp.setSetpoint(s.temp.setT);
     _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
+    _temp.setVentExp(s.ventExp);
     _regSet = s.temp.setT;
     _vt.reset();
     _varOn = false;
@@ -140,6 +141,7 @@ void Dispatcher::settingsChanged(const Settings& s, uint8_t timesMask, uint8_t c
     }
     // 목표는 step()이 정해 넣는다. 바뀌면 바로 판단 (설정 온도 2026-11-26, 변온관리 단계 2026-12-06)
     _temp.setSunShift(s.vt.riseMin, s.vt.setMin);
+    _temp.setVentExp(s.ventExp);
     if (!s.temp.sensorAuto) _tempFound = false;
     else if (!wasAuto && _bootDone) {
         // 끔에서 자동으로: 지금 읽는 전류로 바로 판단한다 (2026-11-28)
@@ -246,6 +248,7 @@ ControlOutputs Dispatcher::step(const ControlInputs& in) {
             v[i].pos = _w[i].pos();
             v[i].home = _w[i].home();
             v[i].limit = _w[i].limitPos();
+            v[i].moving = isMovingState(st);
             vv[i].eligible = v[i].eligible;
             vv[i].moving = isMovingState(st);
             vv[i].posState = v[i].posState;
@@ -290,7 +293,7 @@ void Dispatcher::noteDecide(const Job* jobs, uint8_t n) {
     uint8_t move = 0, close = 0;
     for (uint8_t k = 0; k < n; k++) (jobs[k].type == JobType::CLOSE ? close : move) |= (uint8_t)(1 << jobs[k].window);
     _acts.add(Act::DECIDE, ACT_NO_WIN, (uint8_t)(r.b & 0xFF), move, close, r.d, r.setT, r.alpha, r.beta,
-              (int32_t)(r.uAvg * 1000), r.uCmd);
+              r.innov, r.uCmd);
 }
 
 void Dispatcher::noteVar() {
