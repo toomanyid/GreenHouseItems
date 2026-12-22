@@ -7,7 +7,7 @@
 #include "../../ctl_Safety.h"
 #include "../../app_TempConv.h"
 #include "../../app_Dispatcher.h"
-#include "../../dev_Sim.h"
+#include "../sim_window.h"
 #include "../../Settings.h"
 #include "../../Clock.h"
 
@@ -507,7 +507,7 @@ static void test_dispatcher_sync_and_modes() {
 }
 
 // ------------------------------------------------------------
-//  UI 시험 빌드의 가짜 개폐기 (dev_Sim.h)로 실제 흐름이 끝까지 도는지
+//  가짜 개폐기 (test/sim_window.h)로 실제 흐름이 끝까지 도는지
 // ------------------------------------------------------------
 static void test_uisim_plant() {
     Dispatcher d;

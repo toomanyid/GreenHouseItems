@@ -52,12 +52,6 @@ void setup() {
     Net::bootCheck();   // 텔레그램 업데이트 뒤 시험: 되풀이해 죽으면 이전 펌웨어로 (2026-12-05)
     Serial.printf("\n[boot] %s %02u.%02u  build %s %s\n",
                   PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
-#ifdef WINCTRL_BENCH
-    Serial.println("[boot] !!! BENCH BUILD: relay voltage check OFF. Do not install. !!!");
-#endif
-#ifdef WINCTRL_UISIM
-    Serial.println("[boot] !!! UI SIM BUILD: motors, relay, E-STOP, sensors are FAKE. Do not install. !!!");
-#endif
 
     // 모델 구분 점퍼: 열림(HIGH) 300W, GND(LOW) 50W
     pinMode(PIN_MODEL_JUMPER, INPUT_PULLUP);

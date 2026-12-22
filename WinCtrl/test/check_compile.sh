@@ -4,13 +4,11 @@
 set -e
 cd "$(dirname "$0")/.."
 CXX=${CXX:-g++}
-# 기본 빌드, 책상 시험 빌드, UI 시험 빌드
-for def in "" "-DWINCTRL_BENCH" "-DWINCTRL_UISIM"; do
-  for f in *.cpp; do
-    $CXX -std=gnu++17 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-format-truncation -fsyntax-only -Itest/stubs -I. $def "$f"
-  done
-  $CXX -std=gnu++17 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-format-truncation -fsyntax-only -Itest/stubs -I. $def -x c++ WinCtrl.ino
+# 제품 빌드 (winctrl)
+for f in *.cpp; do
+  $CXX -std=gnu++17 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-format-truncation -fsyntax-only -Itest/stubs -I. "$f"
 done
+$CXX -std=gnu++17 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-format-truncation -fsyntax-only -Itest/stubs -I. -x c++ WinCtrl.ino
 # 부품 시험 (hwtest)
 for f in hwtest/*.cpp; do
   $CXX -std=gnu++17 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-format-truncation -fsyntax-only -Itest/stubs -I. "$f"

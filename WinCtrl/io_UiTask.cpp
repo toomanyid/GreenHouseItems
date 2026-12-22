@@ -495,14 +495,8 @@ static const char* resetText() {
 
 // 켤 때: 왜 켜졌는지, 앞서 언제까지 돌고 있었는지, 지금 설정 (원인을 나중에 찾을 수 있게)
 void Ui::logBoot() {
-    const char* build = "";
-#if defined(WINCTRL_BENCH)
-    build = " BENCH";
-#elif defined(WINCTRL_UISIM)
-    build = " UISIM";
-#endif
-    ActLog::add(ActLog::SYS, "==== 켜짐 #%u: %s %02u.%02u%s (%s %s), 모델 %s", (unsigned)_boot, PRODUCT_NAME,
-                FW_VERSION_MAJOR, FW_VERSION_MINOR, build, __DATE__, __TIME__, _model == Model::W50 ? "50W" : "300W");
+    ActLog::add(ActLog::SYS, "==== 켜짐 #%u: %s %02u.%02u (%s %s), 모델 %s", (unsigned)_boot, PRODUCT_NAME,
+                FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, _model == Model::W50 ? "50W" : "300W");
     ActLog::add(ActLog::SYS, "켜진 이유: %s", resetText());
     uint32_t last = 0;
     Store::rawEach(1, [](const TempRec& r, void* p) { *(uint32_t*)p = r.time; }, &last);
@@ -2160,11 +2154,7 @@ void Ui::drawSplash() {
     char top[17];
     Fmt::splashTop(top, PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR);
     _lcd.setLine(0, top);
-#ifdef WINCTRL_UISIM
-    _lcd.setLine(1, "  UI SIM BUILD  ");    // 가짜 장치로 도는 시험 빌드
-#else
     _lcd.setLine(1, _dateLine);
-#endif
 }
 
 // 켤 때의 경고 (스펙 7절). 기본 구성 경고는 처음 한 번만, 모터 정보 경고는 기본값을 쓰는 동안 매번

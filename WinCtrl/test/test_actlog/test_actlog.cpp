@@ -7,7 +7,7 @@
 #include "../../io_Log.h"
 #include "../../io_ActText.h"
 #include "../../app_Dispatcher.h"
-#include "../../dev_Sim.h"
+#include "../sim_window.h"
 #include "../../Settings.h"
 #include "../../Clock.h"
 
