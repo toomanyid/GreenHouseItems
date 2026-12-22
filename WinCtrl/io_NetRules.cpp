@@ -34,7 +34,7 @@ TgAct decide(const TgMsg& m, int64_t owner, uint32_t maxSize) {
     if (strcmp(w, "?") == 0 || strcmp(w, "help") == 0) return TgAct::HELP;
     if (strcmp(w, "status") == 0) return ask ? TgAct::COMMAND : TgAct::STATUS;
     if (strcmp(w, "time") == 0 || strcmp(w, "raw") == 0 || strcmp(w, "log") == 0 || strcmp(w, "err") == 0
-        || strcmp(w, "set") == 0 || strcmp(w, "mode") == 0) return TgAct::COMMAND;
+        || strcmp(w, "set") == 0 || strcmp(w, "mode") == 0 || strcmp(w, "wx") == 0) return TgAct::COMMAND;
     if (strcmp(w, "wifi") == 0 || strcmp(w, "tg") == 0) return args && !ask ? TgAct::SERIAL_ONLY : TgAct::COMMAND;
     if (strcmp(w, "wps") == 0) return ask ? TgAct::COMMAND : TgAct::SERIAL_ONLY;
     if (w[0] == 'd' && (w[1] == 0 || ((w[1] == '?' || (w[1] >= '1' && w[1] <= '3')) && w[2] == 0))) return TgAct::SERIAL_ONLY;

@@ -218,26 +218,6 @@ static void test_flow() {
     CHECK(r.d.acts().dropped() == 0);
 }
 
-static void test_flow_var() {
-    Rig r;
-    Settings st = siteSettings();
-    st.temp.setT = 200;
-    DateTime t = { 2026, 12, 12, 7, 0, 0 };
-    r.clockS = Clock::toSeconds(t);
-    r.tempUa = 8000;                                          // 12.5도
-    r.mark("변온관리 아침부터");
-    r.d.begin(Model::W50, st, 0);
-    Alert var = { AlertType::MODE_VAR, 0xFF, Cause::NONE };
-    r.d.alert(var, 0);
-    r.run(3600000 + 1800000);                                 // 08:30
-    CHECK(r.next("변온관리 단계 --- -> NGT") && r.next("변온관리 단계 NGT -> MOR"));
-    r.tempUa = 10600;                                         // 20.6도: 오전 환기
-    r.run(600000);
-    CHECK(r.next("오전 환기 시도") && r.next("시도: 온도제어") && r.next("오전 환기 다 열림") && r.next("오전 환기 끝, 창을 닫음: 정한 시간이 지남"));
-    CHECK(r.next("변온관리 단계 AMV -> DAY"));
-    CHECK(r.count("오전 환기 시도") == 1);
-}
-
 // 모든 이벤트의 글이 가장 긴 값에서도 잘리지 않는지
 static void test_lengths() {
     char t[300];
@@ -255,7 +235,6 @@ int main(int argc, char** argv) {
     RUN(test_stamp);
     RUN(test_flood);
     RUN(test_flow);
-    RUN(test_flow_var);
     RUN(test_lengths);
     return finish();
 }

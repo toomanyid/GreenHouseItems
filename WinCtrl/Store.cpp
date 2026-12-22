@@ -3,6 +3,7 @@
 #include <LittleFS.h>
 #include "Store.h"
 #include "Settings.h"
+#include "Clock.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -318,6 +319,84 @@ void logEach(const char* from, const char* until, void (*fn)(const char* line, s
                 len = 0;
             }
         }
+        f.close();
+    }
+}
+
+// ---------------- 기상 기록 (2026-12-22) ----------------
+static WxRec    s_wxLast = {};
+static bool     s_wxHave = false;
+static uint32_t s_wxCount = 0;
+
+static uint32_t monthKey(uint32_t t) { DateTime d = Clock::fromSeconds(t); return (uint32_t)d.year * 12 + (d.month - 1); }
+static void wxName(uint32_t key, char* out) { snprintf(out, 16, "/w%04lu%02lu.bin", (unsigned long)(key / 12), (unsigned long)(key % 12 + 1)); }
+static uint32_t s_wxFirst = 0, s_wxEnd = 0;          // 남아 있는 달 (s_wxFirst ~ s_wxEnd, 0이면 없음)
+static const char* WX_IDX = "/w.idx";
+
+bool wxBegin() {
+    s_wxHave = false; s_wxCount = 0; s_wxFirst = s_wxEnd = 0;
+    if (!s_fsOk) return false;
+    uint32_t a = 0, b = 0;
+    if (loadRange(WX_IDX, WX_MONTHS + 1, a, b) && a >= 2024u * 12) {
+        s_wxFirst = a; s_wxEnd = b;
+        for (uint32_t k = a; k <= b; k++) {
+            char nm[16];
+            wxName(k, nm);
+            File f = LittleFS.open(nm, "r");
+            if (!f) continue;
+            uint32_t n = (uint32_t)(f.size() / sizeof(WxRec));
+            s_wxCount += n;
+            if (n && f.seek((n - 1) * sizeof(WxRec)) && f.read((uint8_t*)&s_wxLast, sizeof(WxRec)) == sizeof(WxRec)) s_wxHave = true;
+            f.close();
+        }
+    }
+    Serial.printf("[wx] weather records %lu\n", (unsigned long)s_wxCount);
+    return true;
+}
+
+bool wxAppend(const WxRec& r) {
+    if (!s_fsOk) return false;
+    if (s_wxHave && r.time <= s_wxLast.time) return false;
+    uint32_t key = monthKey(r.time);
+    char nm[16];
+    wxName(key, nm);
+    if (key != s_wxEnd) {                              // 새 달: 12달보다 오래된 파일을 지운다
+        if (!s_wxFirst) s_wxFirst = key;
+        while (key - s_wxFirst >= WX_MONTHS) {
+            char old[16];
+            wxName(s_wxFirst, old);
+            File f = LittleFS.open(old, "r");
+            if (f) { uint32_t n = (uint32_t)(f.size() / sizeof(WxRec)); s_wxCount = s_wxCount > n ? s_wxCount - n : 0; f.close(); }
+            LittleFS.remove(old);
+            s_wxFirst++;
+        }
+        s_wxEnd = key;
+        if (!saveRange(WX_IDX, s_wxFirst, s_wxEnd)) return false;
+    }
+    File f = LittleFS.open(nm, "a");
+    if (!f) return false;
+    bool ok = f.write((const uint8_t*)&r, sizeof(r)) == sizeof(r);
+    f.close();
+    if (ok) { s_wxLast = r; s_wxHave = true; s_wxCount++; }
+    return ok;
+}
+
+bool wxLast(WxRec& r) { if (s_wxHave) r = s_wxLast; return s_wxHave; }
+uint32_t wxCount() { return s_wxCount; }
+
+void wxEach(uint32_t from, uint32_t until, void (*fn)(const WxRec&, void*), void* ctx) {
+    if (!s_fsOk || !s_wxHave) return;
+    uint32_t k0 = monthKey(from), k1 = monthKey(until);
+    if (k0 < s_wxFirst) k0 = s_wxFirst;
+    if (k1 > s_wxEnd) k1 = s_wxEnd;
+    for (uint32_t k = k0; k <= k1; k++) {
+        char nm[16];
+        wxName(k, nm);
+        File f = LittleFS.open(nm, "r");
+        if (!f) continue;
+        WxRec r;
+        while (f.read((uint8_t*)&r, sizeof(r)) == sizeof(r))
+            if (r.time >= from && r.time <= until) fn(r, ctx);
         f.close();
     }
 }

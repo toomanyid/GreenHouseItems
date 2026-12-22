@@ -1,5 +1,4 @@
 #include "io_ActText.h"
-#include "app_VarTemp.h"
 #include "app_TempRegulator.h"
 #include <stdio.h>
 #include <string.h>
@@ -89,12 +88,8 @@ static const char* homeText(uint8_t p) {     // Window::HomePhase 순서
     return p < 4 ? N[p] : "원점 잡기";
 }
 
-static const char* vent(bool pm) { return pm ? "오후 환기" : "오전 환기"; }
 static const char* both(uint8_t m) { return m == 3 ? "W1,W2" : (m == 1 ? "W1" : (m == 2 ? "W2" : "-")); }
 
-static void flagText(char* out, size_t n, uint8_t f) {
-    snprintf(out, n, "%s", (f & 8) ? " 밤" : "");
-}
 
 void format(const ActEvent& e, char* out, size_t n) {
     const int32_t* v = e.v;
@@ -192,33 +187,7 @@ void format(const ActEvent& e, char* out, size_t n) {
                  e.c ? (e.c == 3 ? " W1,W2 닫기," : (e.c == 1 ? " W1 닫기," : " W2 닫기,")) : "", Num(v[0], 100).s, Num(v[1], 10).s,
                  Num(v[2], 1000).s, Num(v[3], 100).s, Num(v[4], 10).s, Num(v[5], 10).s);
         return;
-    case Act::TFLAGS: {
-        char a[64], b[64];
-        flagText(a, sizeof(a), e.b);
-        flagText(b, sizeof(b), e.a);
-        snprintf(out, n, "온도제어 상태:%s ->%s", a[0] ? a : " 보통", b[0] ? b : " 보통");
-        return;
-    }
     case Act::TARGET: snprintf(out, n, "목표 온도 %s -> %s", Temp(v[0]).s, Temp(v[1]).s); return;
-    case Act::STAGE:
-        snprintf(out, n, "변온관리 단계 %s -> %s, 온도 %s, 목표 %s", VarTempRules::stageName((VtStage)e.b),
-                 VarTempRules::stageName((VtStage)e.a), Temp(v[0]).s, v[1] == TARGET_NONE ? "없음" : Temp(v[1]).s);
-        return;
-    case Act::VENT: {
-        const char* w = "";
-        switch ((VentWhy)e.b) {
-        case VentWhy::COLD:         w = ": 온도가 환기 하한 아래이거나 모름"; break;
-        case VentWhy::OPEN_ALREADY: w = ": 이미 그만큼 열려 있거나 움직일 창이 없음"; break;
-        case VentWhy::PASSED:       w = ": 시각이 지남"; break;
-        case VentWhy::DROPPED:      w = ": 온도가 정한 만큼 떨어짐"; break;
-        case VentWhy::HELD:         w = ": 정한 시간이 지남"; break;
-        default: break;
-        }
-        snprintf(out, n, "%s %s%s, 온도 %s", vent(e.c), e.a == VENT_RUN ? "시도, 창을 엶" : (e.a == VENT_DONE ? "끝, 창을 닫음" : "건너뜀"), w,
-                 Temp(v[0]).s);
-        return;
-    }
-    case Act::VENT_HOLD: snprintf(out, n, "%s 다 열림: 길게는 %ld초 뒤 닫음, 온도 %s", vent(e.c), (long)v[1], Temp(v[0]).s); return;
     case Act::LATE: snprintf(out, n, "제어 주기가 %ldms 밀림", (long)v[0]); return;
     case Act::QUEUE_FULL: snprintf(out, n, "알림 큐가 넘쳐 모두 정지"); return;
     }

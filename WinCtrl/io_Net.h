@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "io_Wx.h"
 
 // ============================================================
 //  4층: 와이파이와 텔레그램 펌웨어 업데이트 (2026-12-03 사용자 결정)
@@ -13,6 +14,8 @@
 //    (takeCommand) 그 답(putReply)을 메시지로, raw와 긴 답(log)은 파일로 보낸다
 //  - 다시 켜기는 화면 태스크가 한다 (모아 둔 기록과 로그를 플래시에 쓴 뒤): restartRequested()
 //  - 텔레그램 서버 인증서는 Go Daddy Root G2(2037년까지)로 확인한다
+//  - NTP로 시스템 시각을 맞추고(2026-12-22), 한 시간에 한 번 기상청 관측과 거창군 예보를 받아 기록에 넘긴다.
+//    둘 다 기록용이고 제어에는 쓰지 않는다. 기상청 키는 secrets.h (git에 없음)
 // ============================================================
 namespace Net {
     enum class State : uint8_t { NOT_SET, CONNECTING, CONNECTED, WPS };
@@ -48,4 +51,7 @@ namespace Net {
     void notify(const char* text);
     void putReply(char* buf, size_t len, bool cut);
     bool restartRequested();
+    // 기상 기록 (2026-12-22, 제어에는 쓰지 않음): 한 시간에 한 건. 화면 태스크가 받아 플래시에 쓴다
+    bool takeWx(WxRec& r);
+    bool kmaKeySet();
 }

@@ -3,3 +3,6 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# 비밀 값 (기상청 키 등, 2026-12-22)
+secrets.h

@@ -144,10 +144,54 @@ static void test_log_files() {
     CHECK(Store::LOG_CHUNK * Store::LOG_CHUNKS + Store::RAW_CAP * sizeof(TempRec) < 3538944u * 85 / 100);
 }
 
+// 기상 기록 (2026-12-22): 달마다 파일, 12달을 넘으면 오래된 달을 지움, 같은 시각은 한 번만, 다시 켜도 이어 감
+#include "Clock.h"
+static uint32_t g_wxN = 0, g_wxFirst = 0, g_wxLastT = 0;
+static void wxCollect(const WxRec& r, void*) { if (!g_wxN) g_wxFirst = r.time; g_wxLastT = r.time; g_wxN++; }
+static uint32_t hourOf(uint16_t y, uint8_t mo, uint8_t d, uint8_t h) { DateTime t = { y, mo, d, h, 0, 0 }; return Clock::toSeconds(t); }
+static void test_weather_files() {
+    g_fs.files.clear();
+    Store::rawBegin();
+    Store::wxBegin();
+    WxRec r;
+    CHECK(!Store::wxLast(r) && Store::wxCount() == 0);
+    Wx::clear(r, hourOf(2026, 12, 22, 19));
+    r.ta = 8; r.flags = 1;
+    CHECK(Store::wxAppend(r));
+    CHECK(!Store::wxAppend(r));                                // 같은 시각
+    r.time += 3600;
+    CHECK(Store::wxAppend(r) && Store::wxCount() == 2);
+    CHECK(g_fs.files.count("/w202612.bin") && g_fs.files["/w202612.bin"].size() == 64);
+    Store::wxBegin();                                          // 다시 켬
+    WxRec l;
+    CHECK(Store::wxLast(l) && l.time == r.time && l.ta == 8 && Store::wxCount() == 2);
+    r.time -= 7200;
+    CHECK(!Store::wxAppend(r));                                // 앞선 시각
+    // 13달을 하루 한 건씩: 가장 오래된 달이 지워진다
+    for (uint8_t k = 1; k <= 13; k++) {
+        uint16_t y = (uint16_t)(2026 + (11 + k) / 12);
+        uint8_t mo = (uint8_t)((11 + k) % 12 + 1);
+        Wx::clear(r, hourOf(y, mo, 1, 0));
+        CHECK(Store::wxAppend(r));
+    }
+    CHECK(!g_fs.files.count("/w202612.bin") && !g_fs.files.count("/w202701.bin"));
+    CHECK(g_fs.files.count("/w202702.bin") && g_fs.files.count("/w202801.bin"));
+    CHECK(Store::wxCount() == 12);
+    g_wxN = 0;
+    Store::wxEach(0, 0xFFFFFFFF, wxCollect, nullptr);
+    CHECK(g_wxN == 12 && g_wxFirst == hourOf(2027, 2, 1, 0) && g_wxLastT == hourOf(2028, 1, 1, 0));
+    g_wxN = 0;
+    Store::wxEach(hourOf(2027, 6, 1, 0), hourOf(2027, 8, 1, 0), wxCollect, nullptr);
+    CHECK(g_wxN == 3);
+    Store::wxBegin();
+    CHECK(Store::wxCount() == 12);
+}
+
 int main() {
     RUN(test_error_log_migrate);
     RUN(test_order_and_old_files);
     RUN(test_log_files);
     RUN(test_wrap_deletes_oldest_file);
+    RUN(test_weather_files);
     return finish();
 }

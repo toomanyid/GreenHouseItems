@@ -3,6 +3,7 @@
 #include "Types.h"
 #include "ErrorLog.h"
 #include "app_TempRegulator.h"
+#include "io_Wx.h"
 
 // ============================================================
 //  플래시 저장 (NVS). 화면 태스크만 부른다.
@@ -53,4 +54,15 @@ namespace Store {
     // 시각이 from 이상, until 이하인 줄을 오래된 것부터 (앞글자 비교라 "2026-12-12 13"처럼 짧아도 된다).
     // 빈 글이면 그쪽 끝이 없다. 시각이 없는 줄(up+...)은 앞 줄을 따라간다
     void     logEach(const char* from, const char* until, void (*fn)(const char* line, size_t n, void*), void* ctx);
+
+    // 기상 기록 (2026-12-22, 제어에는 쓰지 않음): 한 시간에 한 건(WxRec 32바이트), 달마다 파일 하나(/wYYYYMM.bin),
+    // 12달을 넘으면 새 달 파일을 만들 때 가장 오래된 것을 지운다 (한 달 약 24KB, 12달 약 290KB).
+    // rawBegin() 뒤에 부른다
+    const uint8_t  WX_MONTHS = 12;
+    bool     wxBegin();
+    bool     wxAppend(const WxRec& r);             // 마지막 것보다 앞이거나 같은 시각이면 쓰지 않는다 (false)
+    bool     wxLast(WxRec& r);                     // 마지막에 쓴 것
+    uint32_t wxCount();                            // 남아 있는 건수
+    // 시각이 from 이상, until 이하인 것을 오래된 것부터
+    void     wxEach(uint32_t from, uint32_t until, void (*fn)(const WxRec&, void*), void* ctx);
 }

@@ -34,24 +34,6 @@ void defaultsTemp(TempSettings& t) {
     t.offset     = 0;
 }
 
-// 변온관리 기본값 (2026-12-06 사용자 결정). 일출·일몰 보정 30분, 환기는 20초 열고 2도나 3분
-void defaultsVar(VarTempSettings& v) {
-    v.riseMin   = 30;
-    v.setMin    = 30;
-    v.amMin     = 120;
-    v.pmMin     = 120;
-    v.amOpenS   = 20;
-    v.pmOpenS   = 20;
-    v.amHoldMin = 3;
-    v.pmHoldMin = 3;
-    v.amDrop    = 20;
-    v.pmDrop    = 20;
-    v.amEarly   = 200;
-    v.dayT      = 250;
-    v.eveT      = 200;
-    v.minT      = 150;
-}
-
 void defaults(Settings& s) {
     s.version = SETTINGS_VERSION;
     defaultsWindow(s.win[0]);
@@ -61,7 +43,6 @@ void defaults(Settings& s) {
     s.alarmSound = true;
     s.relayUse   = false;     // 기본 구성은 MC 없음 (2026-11-28)
     s.basicAcked = false;
-    defaultsVar(s.vt);
     s.ventExp    = 0;         // 개도 그대로 (2026-12-22)
 }
 
@@ -121,24 +102,10 @@ bool validTemp(const TempSettings& t) {
     return true;
 }
 
-static bool minutesOk(uint8_t m) { return m <= RANGE_VT_MIN_MAX && m % RANGE_VT_MIN_STEP == 0; }
-static bool tempOk(int16_t t) { return t >= RANGE_TEMP_MIN && t <= RANGE_TEMP_MAX; }
-
-bool validVar(const VarTempSettings& v) {
-    if (!minutesOk(v.riseMin) || !minutesOk(v.setMin) || !minutesOk(v.amMin) || !minutesOk(v.pmMin)) return false;
-    if (v.amOpenS < RANGE_VT_OPEN_MIN || v.amOpenS > RANGE_VT_OPEN_MAX) return false;
-    if (v.pmOpenS < RANGE_VT_OPEN_MIN || v.pmOpenS > RANGE_VT_OPEN_MAX) return false;
-    if (v.amHoldMin < RANGE_VT_HOLD_MIN || v.amHoldMin > RANGE_VT_HOLD_MAX) return false;
-    if (v.pmHoldMin < RANGE_VT_HOLD_MIN || v.pmHoldMin > RANGE_VT_HOLD_MAX) return false;
-    if (v.amDrop < RANGE_VT_DROP_MIN || v.amDrop > RANGE_VT_DROP_MAX) return false;
-    if (v.pmDrop < RANGE_VT_DROP_MIN || v.pmDrop > RANGE_VT_DROP_MAX) return false;
-    return tempOk(v.amEarly) && tempOk(v.dayT) && tempOk(v.eveT) && tempOk(v.minT);
-}
-
 bool validVentExp(int16_t e) { return e >= RANGE_VENTEXP_MIN && e <= RANGE_VENTEXP_MAX; }
 
 bool valid(const Settings& s) {
-    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp) && validVar(s.vt) && validVentExp(s.ventExp);
+    return validWindow(s.win[0]) && validWindow(s.win[1]) && validTemp(s.temp) && validVentExp(s.ventExp);
 }
 
 // ------------------------------------------------------------
@@ -146,6 +113,14 @@ bool valid(const Settings& s) {
 //  WindowSettings나 TempSettings의 모양이 바뀌면 그 옛 모양도 여기에 따로 얼려 둔다.
 // ------------------------------------------------------------
 namespace {
+// 변온관리 (저장 모양 5~7, 2026-12-06 ~ 2026-12-22). 8에서 지움
+struct VarTempSettings {
+    uint8_t  riseMin, setMin, amMin, pmMin, amOpenS, pmOpenS, amHoldMin, pmHoldMin;
+    int16_t  amDrop, pmDrop, amEarly, dayT, eveT, minT;
+};
+// 변온관리 기본값 (4 → 5로 옮길 때)
+const VarTempSettings VAR_DEFAULTS = { 30, 30, 120, 120, 20, 20, 3, 3, 20, 20, 200, 250, 200, 150 };
+
 struct WindowSettingsV5 {           // 3, 4, 5의 창 설정 (2026-11-22 ~ 2026-12-09)
     cs_t     upTime;
     cs_t     downTime;
@@ -182,6 +157,18 @@ struct SettingsV6 {                 // 2026-12-10 ~ 2026-12-21
     VarTempSettings  vt;
 };
 
+struct SettingsV7 {                 // 2026-12-22 (펌웨어 01.09)
+    uint16_t         version;
+    WindowSettings   win[2];        // 6, 7, 8 같은 모양
+    TempSettings     temp;
+    bool             clickSound;
+    bool             alarmSound;
+    bool             relayUse;
+    bool             basicAcked;
+    VarTempSettings  vt;
+    int16_t          ventExp;
+};
+
 struct SettingsV3 {                 // 2026-11-22 ~ 2026-11-27
     uint16_t         version;
     WindowSettingsV5 win[2];        // 3, 4, 5는 같은 모양
@@ -216,8 +203,6 @@ void v3to4(const SettingsV3& o, SettingsV4& s) {
 
 // 4 → 5: 변온관리가 생김. 경고 없이 기본값으로 채운다 (2026-12-06 사용자 결정)
 void v4to5(const SettingsV4& o, SettingsV5& s) {
-    Settings d;
-    defaults(d);
     s.version = 5;
     s.win[0] = o.win[0];
     s.win[1] = o.win[1];
@@ -226,7 +211,7 @@ void v4to5(const SettingsV4& o, SettingsV5& s) {
     s.alarmSound = o.alarmSound;
     s.relayUse = o.relayUse;
     s.basicAcked = o.basicAcked;
-    s.vt = d.vt;
+    s.vt = VAR_DEFAULTS;
 }
 
 // 5 → 6: 창별 하강 흘러내림이 생김. 0(보정 없음)으로 채운다 (2026-12-10)
@@ -245,8 +230,8 @@ void win5to6(const WindowSettingsV5& o, WindowSettings& w) {
     w.driftDn = 0;
 }
 
-void v6to7(const SettingsV6& o, Settings& s) {
-    defaults(s);
+void v6to7(const SettingsV6& o, SettingsV7& s) {
+    s.version = 7;
     s.win[0] = o.win[0];
     s.win[1] = o.win[1];
     s.temp = o.temp;
@@ -256,6 +241,19 @@ void v6to7(const SettingsV6& o, Settings& s) {
     s.basicAcked = o.basicAcked;
     s.vt = o.vt;
     s.ventExp = 0;
+}
+
+// 7 → 8: 변온관리를 지움. 나머지는 그대로 (2026-12-22)
+void v7to8(const SettingsV7& o, Settings& s) {
+    defaults(s);
+    s.win[0] = o.win[0];
+    s.win[1] = o.win[1];
+    s.temp = o.temp;
+    s.clickSound = o.clickSound;
+    s.alarmSound = o.alarmSound;
+    s.relayUse = o.relayUse;
+    s.basicAcked = o.basicAcked;
+    s.ventExp = o.ventExp;
 }
 
 void v5to6(const SettingsV5& o, SettingsV6& s) {
@@ -273,7 +271,7 @@ void v5to6(const SettingsV5& o, SettingsV6& s) {
 
 static_assert(sizeof(Settings) <= SETTINGS_RAW_MAX && sizeof(SettingsV3) <= SETTINGS_RAW_MAX
               && sizeof(SettingsV4) <= SETTINGS_RAW_MAX && sizeof(SettingsV5) <= SETTINGS_RAW_MAX
-              && sizeof(SettingsV6) <= SETTINGS_RAW_MAX,
+              && sizeof(SettingsV6) <= SETTINGS_RAW_MAX && sizeof(SettingsV7) <= SETTINGS_RAW_MAX,
               "SETTINGS_RAW_MAX를 늘린다");
 
 LoadResult load(const void* raw, size_t n, Settings& out) {
@@ -284,39 +282,21 @@ LoadResult load(const void* raw, size_t n, Settings& out) {
     if (ver == SETTINGS_VERSION) {
         if (n != sizeof(Settings)) return LOAD_NONE;
         memcpy(&s, raw, sizeof(s));
-    } else if (ver == 6) {
-        if (n != sizeof(SettingsV6)) return LOAD_NONE;
-        SettingsV6 o;
-        memcpy(&o, raw, sizeof(o));
-        v6to7(o, s);
-    } else if (ver == 5) {
-        if (n != sizeof(SettingsV5)) return LOAD_NONE;
-        SettingsV5 o;
-        memcpy(&o, raw, sizeof(o));
-        SettingsV6 m6;
-        v5to6(o, m6);
-        v6to7(m6, s);
-    } else if (ver == 4) {
-        if (n != sizeof(SettingsV4)) return LOAD_NONE;
-        SettingsV4 o;
-        memcpy(&o, raw, sizeof(o));
-        SettingsV5 m5;
-        v4to5(o, m5);
-        SettingsV6 m6;
-        v5to6(m5, m6);
-        v6to7(m6, s);
-    } else if (ver == 3) {
-        if (n != sizeof(SettingsV3)) return LOAD_NONE;
-        SettingsV3 o;
-        memcpy(&o, raw, sizeof(o));
-        SettingsV4 m;
-        v3to4(o, m);
-        SettingsV5 m5;
-        v4to5(m, m5);
-        SettingsV6 m6;
-        v5to6(m5, m6);
-        v6to7(m6, s);
-        // 다음 버전이 생기면: 7 → 8을 여기와 위에 이어 부른다
+    } else if (ver >= 3 && ver <= 7) {
+        // 한 버전씩 옮긴다: 3 → 4 → 5 → 6 → 7 → 8
+        SettingsV3 o3; SettingsV4 o4; SettingsV5 o5; SettingsV6 o6; SettingsV7 o7;
+        size_t need = ver == 3 ? sizeof(o3) : ver == 4 ? sizeof(o4) : ver == 5 ? sizeof(o5) : ver == 6 ? sizeof(o6) : sizeof(o7);
+        if (n != need) return LOAD_NONE;
+        if (ver == 3) { memcpy(&o3, raw, sizeof(o3)); v3to4(o3, o4); }
+        if (ver == 4) memcpy(&o4, raw, sizeof(o4));
+        if (ver <= 4) v4to5(o4, o5);
+        if (ver == 5) memcpy(&o5, raw, sizeof(o5));
+        if (ver <= 5) v5to6(o5, o6);
+        if (ver == 6) memcpy(&o6, raw, sizeof(o6));
+        if (ver <= 6) v6to7(o6, o7);
+        if (ver == 7) memcpy(&o7, raw, sizeof(o7));
+        v7to8(o7, s);
+        // 다음 버전이 생기면: SettingsV8을 얼리고 8 → 9를 여기에 잇는다
     } else {
         return LOAD_NONE;            // 2 이하, 또는 이 펌웨어보다 새 버전
     }

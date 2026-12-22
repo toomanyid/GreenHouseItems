@@ -13,6 +13,14 @@
 #include "io_NetRules.h"
 #include "config.h"
 #include "io_Log.h"
+#include "io_Wx.h"
+#include "dev_SysClock.h"
+#if __has_include("secrets.h")
+#include "secrets.h"                              // 기상청 키 (git에 없음, secrets.example.h)
+#endif
+#ifndef KMA_AUTH_KEY
+#define KMA_AUTH_KEY ""
+#endif
 
 using NetRules::TgAct;
 using NetRules::TgMsg;
@@ -48,6 +56,32 @@ static const char* CA_G2 =
 "2GTzLH4U/ALqn83/B2gX2yKQOC16jdFU8WnjXzPKej17CuPKf1855eJ1usV2GDPO\n"
 "LPAvTK33sefOT6jEm0pUBsV/fdUID+Ic/n4XuKxe9tQWskMJDE32p2u0mYRlynqI\n"
 "4uJEvlz36hz1\n"
+"-----END CERTIFICATE-----\n";
+
+// DigiCert Global Root G2 (apihub.kma.go.kr의 뿌리, 2038-01-15까지, 2026-12-22 확인)
+// SHA256 CB:3C:CB:B7:60:31:E5:E0:13:8F:8D:D3:9A:23:F9:DE:47:FF:C3:5E:43:C1:14:4C:EA:27:D4:6A:5A:B1:CB:5F
+static const char* CA_DIGICERT_G2 =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n"
+"MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
+"d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n"
+"MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\n"
+"MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\n"
+"b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n"
+"9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n"
+"2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n"
+"1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\n"
+"q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\n"
+"tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\n"
+"vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\n"
+"BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n"
+"5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n"
+"1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\n"
+"NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\n"
+"Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n"
+"8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\n"
+"pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n"
+"MrY=\n"
 "-----END CERTIFICATE-----\n";
 
 static const uint32_t POLL_S = 20;               // 텔레그램 롱 폴링
@@ -439,14 +473,15 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
 
 static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
     send(cli, token, chat,
-         "WinCtrl 봇. 명령 뒤에 ? 를 붙이면 쓰는 법이 나옵니다 (예: /log ?, /set day ?)\n"
+         "WinCtrl 봇. 명령 뒤에 ? 를 붙이면 쓰는 법이 나옵니다 (예: /log ?, /set set ?)\n"
          "/status - 지금 상태\n"
-         "/set - 설정 보기. /set day 20.0 처럼 바꿈 (온도, 변온관리, 소리만)\n"
-         "/mode - 모드 보기. /mode var | auto | manual\n"
+         "/set - 설정 보기. /set set 25.0 처럼 바꿈 (온도, 소리만)\n"
+         "/mode - 모드 보기. /mode auto | manual\n"
          "/err - 에러 기록 (최근 것부터, * 확인 안 함)\n"
          "/time - 시각. /time 2026-12-05 16:00 처럼 맞춤\n"
          "/log - 동작 로그 (기본 최근 24시간)\n"
          "/raw - 온도제어 30초 기록 CSV 파일 (기본 1시간)\n"
+         "/wx - 기상 기록 CSV 파일 (기본 24시간, 기록용)\n"
          "/wifi - 와이파이와 텔레그램 상태\n"
          "/tg - 봇 설정 보기\n"
          "펌웨어 .bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
@@ -458,7 +493,7 @@ static void runCommand(NetworkClientSecure& cli, const char* token, int64_t chat
     char line[sizeof(s_cmdLine)];
     NetRules::toCommand(text, line, sizeof(line));
     { Lock l; memcpy(s_cmdLine, line, sizeof(s_cmdLine)); s_cmdSt = CmdSt::ASKED; }
-    bool isRaw = strncmp(line, "raw", 3) == 0;
+    bool isRaw = strncmp(line, "raw", 3) == 0 || strncmp(line, "wx", 2) == 0;   // CSV 파일로
     if (isRaw || strncmp(line, "log", 3) == 0) send(cli, token, chat, "기록을 모으는 중...");
     char* rep = nullptr;
     size_t len = 0;
@@ -589,6 +624,93 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
     }
 }
 
+// ---------------- 기상 기록 (2026-12-22, 제어에는 쓰지 않음) ----------------
+// 한 시간에 한 번: 기상청 ASOS 284(거창) 시간 자료와 거창군 동네예보(남상면 77,85).
+// 관측은 정시 약 16분 뒤에 올라오므로 20분 뒤부터 받는다. 못 받으면 10분 뒤 다시, 3번 못 받으면 예보만 남긴다.
+// 시계가 없으면 받지 않는다. 기상청 주소에 키가 들어가므로 주소는 로그와 시리얼에 찍지 않는다
+static const uint32_t WX_RETRY_MS = 600000;
+static const uint8_t  WX_TRIES = 3;
+static WxRec    s_wxBox = {};
+static bool     s_wxNew = false;
+static uint32_t s_wxDone = 0, s_wxTryMs = 0;
+static uint8_t  s_wxTries = 0;
+static bool     s_wxKmaOk = false, s_wxFcOk = false;   // 이번 시각에 받은 것 (다시 할 때 받은 것은 두고)
+static WxRec    s_wxCur = {};
+
+static int kmaGet(uint32_t hourS, String& body) {
+    if (!KMA_AUTH_KEY[0]) return -2;
+    static NetworkClientSecure kcli;
+    static bool init = false;
+    if (!init) { kcli.setCACert(CA_DIGICERT_G2); init = true; }
+    DateTime t = Clock::fromSeconds(hourS);
+    char url[200];
+    snprintf(url, sizeof(url), "https://apihub.kma.go.kr/api/typ01/url/kma_sfctm2.php?tm=%04u%02u%02u%02u00&stn=284&help=0&authKey=%s",
+             t.year, t.month, t.day, t.hour, KMA_AUTH_KEY);
+    int code = httpGet(kcli, String(url), body, 20000);
+    memset(url, 0, sizeof(url));
+    return code;
+}
+
+static int forecastGet(String& body) {
+    NetworkClient c;
+    HTTPClient http;
+    http.setTimeout(20000);
+    http.setConnectTimeout(10000);
+    if (!http.begin(c, String("http://rain.geochang.go.kr/mobile/dfs/hour3forecast"))) return -1;
+    http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+    static const char form[] = "nx=77&ny=85";
+    int code = http.POST((uint8_t*)form, sizeof(form) - 1);
+    if (code > 0) body = http.getString();
+    http.end();
+    return code;
+}
+
+static void weatherTick() {
+    DateTime now;
+    if (!SysClock::read(now)) return;                  // 시계가 없으면 받지 않는다
+    uint32_t n = Clock::toSeconds(now);
+    uint32_t hour = n - n % 3600;
+    if (now.minute < 20) hour -= 3600;                 // 이번 정시 관측은 아직 안 올라옴
+    if (hour == s_wxDone) return;
+    if (hour != s_wxCur.time) {                        // 새 시각
+        Wx::clear(s_wxCur, hour);
+        s_wxTries = 0; s_wxKmaOk = s_wxFcOk = false; s_wxTryMs = 0;
+    }
+    if (s_wxTryMs && millis() - s_wxTryMs < WX_RETRY_MS) return;
+    s_wxTryMs = millis() | 1;
+    s_wxTries++;
+    int kc = 0, fc = 0;
+    if (!s_wxKmaOk) {
+        String b;
+        kc = kmaGet(hour, b);
+        if (kc == 200 && Wx::parseKma(b.c_str(), s_wxCur) && s_wxCur.time == hour) s_wxKmaOk = true;
+        else s_wxCur.time = hour;
+    }
+    if (!s_wxFcOk) {
+        String b;
+        fc = forecastGet(b);
+        if (fc == 200 && Wx::parseForecast(b.c_str(), s_wxCur)) s_wxFcOk = true;
+    }
+    bool give = (s_wxKmaOk || !KMA_AUTH_KEY[0]) && s_wxFcOk;
+    if (!give && s_wxTries >= WX_TRIES) give = s_wxKmaOk || s_wxFcOk;
+    if (!s_wxKmaOk && s_wxTries == 1 && KMA_AUTH_KEY[0]) Serial.printf("[wx] KMA not received (%d), retry in 10 min\n", kc);
+    if (!s_wxFcOk && s_wxTries == 1) Serial.printf("[wx] forecast not received (%d), retry in 10 min\n", fc);
+    if (give || s_wxTries >= WX_TRIES) {
+        if (give) { Lock l; s_wxBox = s_wxCur; s_wxNew = true; }
+        else ActLog::add(ActLog::NET, "기상 기록 못 받음 (기상청 %d, 예보 %d)", kc, fc);
+        s_wxDone = hour;
+    }
+}
+
+bool takeWx(WxRec& r) {
+    Lock l;
+    if (!s_wxNew) return false;
+    r = s_wxBox; s_wxNew = false;
+    return true;
+}
+
+bool kmaKeySet() { return KMA_AUTH_KEY[0] != 0; }
+
 // ---------------- 태스크 ----------------
 static void loop(void*) {
     static NetworkClientSecure cli;
@@ -686,7 +808,9 @@ static void loop(void*) {
             }
             pollBot(cli, token, owner);
             if (s_trial && s_info.botOk) trialPassed();
+            weatherTick();
         } else {
+            if (up) weatherTick();
             vTaskDelay(pdMS_TO_TICKS(500));
         }
     }
@@ -701,6 +825,7 @@ void begin(const char* token, int64_t owner) {
     WiFi.setAutoReconnect(true);
     WiFi.setSleep(false);   // 절전(모뎀 슬립)을 끈다: 업데이트 받기가 초당 2KB로 느렸다 (2026-12-05). 24V 전원이라 전력은 상관없다
     WiFi.setHostname("winctrl");
+    SysClock::startNtp();                         // 와이파이가 붙으면 맞추고 1시간마다 다시 (2026-12-22)
     char ssid[33];
     if (storedSsid(ssid, sizeof(ssid))) { WiFi.begin(); Serial.printf("[net] WiFi '%s' connecting\n", ssid); }
     else Serial.println("[net] WiFi not set: 'wps' (then press router WPS) or 'wifi NAME PASSWORD'");

@@ -41,6 +41,7 @@ inline uint32_t analogReadMilliVolts(uint8_t) { return 0; }
 inline void analogSetPinAttenuation(uint8_t, adc_attenuation_t) {}
 inline unsigned long millis() { return 0; }
 inline void delay(uint32_t) {}
+inline void configTime(long, int, const char*, const char* = nullptr, const char* = nullptr) {}
 inline void delayMicroseconds(uint32_t) {}
 inline bool ledcAttach(uint8_t, uint32_t, uint8_t) { return true; }
 inline bool ledcWrite(uint8_t, uint32_t) { return true; }

@@ -18,9 +18,10 @@
 #include "io_Net.h"
 #include "io_NetRules.h"
 #include "dev_Rtc.h"
+#include "dev_SysClock.h"
+#include "io_Wx.h"
 #include "Clock.h"
 #include "io_Out.h"
-#include "app_VarTemp.h"
 #include "io_Log.h"
 #include "io_ActText.h"
 #include <esp_system.h>
@@ -41,10 +42,6 @@ enum Fmt_ : uint8_t {
     F_ONOFF,
     F_HAVE,      // USED/NONE (MC)
     F_NUM,       // 정수 그대로 (시계)
-    F_MINP,      // 분, "+30m 08:10" (기준 시각 + 분, 오늘 시각)
-    F_MINM,      // 분, "-30m 16:45" (기준 시각 − 분)
-    F_OPEN,      // 환기 여는 초, "20s 13%/14%" (창마다 백분율)
-    F_MINUTES,   // 분, "3m"
     F_TIME2      // 0.01초 단위 시간 "0.42s" (하강 흘러내림, 2026-12-10)
 };
 
@@ -111,34 +108,11 @@ const FieldDef SOUND_FIELDS[S_COUNT] = {
     { "ALARM SOUND", 0, 1, 1, F_ONOFF },
 };
 
-// 변온관리 (2026-12-06 사용자 결정). 하루 순서대로. 기본값은 SettingsRules::defaultsVar
-enum VarField : uint8_t {
-    V_RISE, V_SET, V_AM, V_AMEARLY, V_AMOPEN, V_AMDROP, V_AMHOLD, V_DAY,
-    V_PM, V_PMOPEN, V_PMDROP, V_PMHOLD, V_EVE, V_MINT, V_COUNT
-};
-const FieldDef VAR_FIELDS[V_COUNT] = {
-    { "SUNRISE +", 0, RANGE_VT_MIN_MAX, RANGE_VT_MIN_STEP, F_MINP },     // 계산한 일출 + 분 = 해 드는 때
-    { "SUNSET -",  0, RANGE_VT_MIN_MAX, RANGE_VT_MIN_STEP, F_MINM },     // 계산한 일몰 − 분 = 밤 시작
-    { "AM VENT",   0, RANGE_VT_MIN_MAX, RANGE_VT_MIN_STEP, F_MINP },     // 보정 일출 + 분
-    { "AM EARLY",  RANGE_TEMP_MIN, RANGE_TEMP_MAX, 5, F_TEMP },          // 이 온도면 오전 환기를 앞당김
-    { "AM OPEN",   RANGE_VT_OPEN_MIN, RANGE_VT_OPEN_MAX, 1, F_OPEN },
-    { "AM DROP",   RANGE_VT_DROP_MIN, RANGE_VT_DROP_MAX, 5, F_TEMP },
-    { "AM TIME",   RANGE_VT_HOLD_MIN, RANGE_VT_HOLD_MAX, 1, F_MINUTES },
-    { "DAY TEMP",  RANGE_TEMP_MIN, RANGE_TEMP_MAX, 5, F_TEMP },
-    { "PM VENT",   0, RANGE_VT_MIN_MAX, RANGE_VT_MIN_STEP, F_MINM },     // 보정 일몰 − 분
-    { "PM OPEN",   RANGE_VT_OPEN_MIN, RANGE_VT_OPEN_MAX, 1, F_OPEN },
-    { "PM DROP",   RANGE_VT_DROP_MIN, RANGE_VT_DROP_MAX, 5, F_TEMP },
-    { "PM TIME",   RANGE_VT_HOLD_MIN, RANGE_VT_HOLD_MAX, 1, F_MINUTES },
-    { "EVE TEMP",  RANGE_TEMP_MIN, RANGE_TEMP_MAX, 5, F_TEMP },
-    { "VENT MIN",  RANGE_TEMP_MIN, RANGE_TEMP_MAX, 5, F_TEMP },          // 이 아래면 환기하지 않음
-};
-
 const char* const TOP_ITEMS[] = {
-    "HARDWARE", "WINDOW 1", "WINDOW 2", "CALIBRATE", "TEMP CONTROL", "VAR TEMP", "DIAG", "SOUND", "ERROR LOG",
+    "HARDWARE", "WINDOW 1", "WINDOW 2", "CALIBRATE", "TEMP CONTROL", "DIAG", "SOUND", "ERROR LOG",
     "INFO", "CLOCK", "WIFI", "EXIT"
 };
-const uint8_t TOP_COUNT = 13;
-const uint8_t TOP_VAR = 5;          // 변온관리에서 누른 채 왼쪽으로 바로 가는 곳
+const uint8_t TOP_COUNT = 12;       // VAR TEMP는 2026-12-22에 지움
 
 // NOTICE: 켤 때의 경고 화면들. 짧게 누를 때마다 다음 장, 마지막 장에서 누르면 MAIN
 enum class Screen : uint8_t { SPLASH, NOTICE, MAIN, MENU };
@@ -148,10 +122,10 @@ enum class Level : uint8_t {
     TOP, LIST, EDIT, CAL_SELECT, CAL_CONFIRM, CAL_RUN, CAL_RESULT, CAL_SAVE, DIAG, LOG, INFO, WIFI, MSG
 };
 
-enum class ListKind : uint8_t { WIN, TEMP, SOUND, HW, CLOCK, VAR };
+enum class ListKind : uint8_t { WIN, TEMP, SOUND, HW, CLOCK };
 
 // 텔레그램·시리얼 /set 항목 (2026-12-15 사용자 결정). 메뉴의 같은 항목(목록, 번호)을 그대로 쓴다.
-// 바꿀 수 있는 것은 온도, 변온관리, 소리뿐. 창 설정과 구성(HARDWARE)은 보기만: 멀리서 잘못 넣으면
+// 바꿀 수 있는 것은 온도와 소리뿐. 창 설정과 구성(HARDWARE)은 보기만: 멀리서 잘못 넣으면
 // 창이 리밋까지 못 가거나 과부하를 놓칠 수 있고 현장에서만 고칠 수 있다
 struct SetKey {
     const char* key;
@@ -167,20 +141,6 @@ const SetKey SET_KEYS[] = {
     { "t20",     ListKind::TEMP, T_20,      true,  "20mA 온도",        "온도 센서 20mA일 때 온도 (센서 환산)" },
     { "offset",  ListKind::TEMP, T_OFFSET,  true,  "온도 보정",        "읽은 온도에 더하는 값" },
     { "ventexp", ListKind::TEMP, T_VENTEXP, true,  "환기량 모양",      "개도에 대한 환기량 모양. 0은 개도 그대로, 양수는 조금 열어도 환기가 큼(53이면 개도 30%에 약 80%)" },
-    { "rise",    ListKind::VAR,  V_RISE,    true,  "일출 +분",         "해 드는 때 = 계산한 일출 + 분. 아침(MOR) 시작" },
-    { "sunset",  ListKind::VAR,  V_SET,     true,  "일몰 -분",         "밤 시작 = 계산한 일몰 - 분" },
-    { "amvent",  ListKind::VAR,  V_AM,      true,  "오전 환기 +분",    "오전 환기 시각 = 해 드는 때 + 분" },
-    { "amearly", ListKind::VAR,  V_AMEARLY, true,  "아침 온도",        "아침 목표. 이 온도에 닿으면 오전 환기를 앞당김" },
-    { "amopen",  ListKind::VAR,  V_AMOPEN,  true,  "오전 여는 초",     "오전 환기 때 두 창을 home에서 여는 초" },
-    { "amdrop",  ListKind::VAR,  V_AMDROP,  true,  "오전 닫는 하강",   "오전 환기: 열 때보다 이만큼 떨어지면 닫음" },
-    { "amtime",  ListKind::VAR,  V_AMHOLD,  true,  "오전 여는 분",     "오전 환기: 다 연 뒤 열어 두는 분" },
-    { "day",     ListKind::VAR,  V_DAY,     true,  "낮 온도",          "낮(DAY)과 오후 환기 때 목표 온도" },
-    { "pmvent",  ListKind::VAR,  V_PM,      true,  "오후 환기 -분",    "오후 환기 시각 = 밤 시작 - 분" },
-    { "pmopen",  ListKind::VAR,  V_PMOPEN,  true,  "오후 여는 초",     "오후 환기 때 두 창을 home에서 여는 초" },
-    { "pmdrop",  ListKind::VAR,  V_PMDROP,  true,  "오후 닫는 하강",   "오후 환기: 열 때보다 이만큼 떨어지면 닫음" },
-    { "pmtime",  ListKind::VAR,  V_PMHOLD,  true,  "오후 여는 분",     "오후 환기: 다 연 뒤 열어 두는 분" },
-    { "eve",     ListKind::VAR,  V_EVE,     true,  "저녁 온도",        "저녁(EVE) 목표 온도" },
-    { "ventmin", ListKind::VAR,  V_MINT,    true,  "환기 하한",        "환기를 시작할 때 이 온도 아래면 하지 않음" },
     { "click",   ListKind::SOUND, S_CLICK,  true,  "엔코더 소리",      "엔코더를 돌릴 때 소리" },
     { "alarm",   ListKind::SOUND, S_ALARM,  true,  "경고음",           "에러, 경고 때 소리" },
     { "mc",      ListKind::HW,   HW_MC,     false, "주 MC",            "주 MC 사용 (HARDWARE)" },
@@ -206,15 +166,12 @@ struct SetRef {
     const char* desc;
 };
 
-// 평소 화면에서 고른 항목이 곧 모드다 (스펙 7절). VAR 변온관리, TEMP 자동(설정 온도 하나), 나머지는 수동.
-// 누른 채 돌리기로 변온관리 ↔ 자동 ↔ 수동 (2026-12-06)
-enum class Item : uint8_t { TEMP, SYNC, W1, W2, VAR };
-// 저장하는 값: 자동 0, 위치 동기 1, 변온관리 2. 개별 항목은 위치 동기로 돌아가므로 1로 저장.
-// 저장한 것이 없으면 변온관리 (2026-12-06)
-const uint8_t SAVED_TEMP = 0, SAVED_SYNC = 1, SAVED_VAR = 2;   // SYNC = 개별 화면의 1+2(둘 다)
-
-// 온도 화면에서 돌려 바꾸는 값: 자동은 설정 온도, 변온관리는 지금 단계의 온도 (밤에는 없음)
-enum EditField : uint8_t { EF_NONE, EF_SET, EF_AMEARLY, EF_DAY, EF_EVE };
+// 평소 화면에서 고른 항목이 곧 모드다 (스펙 7절). TEMP 자동(설정 온도 하나), 나머지는 수동.
+// 누른 채 돌리기로 자동 ↔ 수동 (변온관리는 2026-12-22에 지움)
+enum class Item : uint8_t { TEMP, SYNC, W1, W2 };
+// 저장하는 값: 자동 0, 위치 동기 1. 개별 항목은 위치 동기로 돌아가므로 1로 저장.
+// 저장한 것이 없거나 옛 변온관리(2)면 자동 (2026-12-22)
+const uint8_t SAVED_TEMP = 0, SAVED_SYNC = 1;   // SYNC = 개별 화면의 1+2(둘 다)
 
 enum class Glyphs : uint8_t { NONE, BIG, WIDE };
 
@@ -257,6 +214,11 @@ private:
     bool clockNow(uint32_t now, DateTime& t) const;
     uint32_t stampNow(uint32_t now, bool& rtc) const;
     void saveClockField(uint32_t now);
+    bool setClockTo(const DateTime& t, const char* how);   // 시스템 시각과 (있으면) RTC에 넣는다
+    const char* clockSrcText() const;
+    void wxTick();
+    void wxStatusLine(char* out, size_t n) const;
+    bool cmdWx(const char* arg, Out& o);
     void statsTick(uint32_t now);
     void printStamp(Out& o, uint32_t stamp) const;
 public:
@@ -277,6 +239,11 @@ private:
     Rtc      _rtc;
     bool     _clockOk = false;
     uint32_t _clockBase = 0, _clockMs = 0, _clockSyncMs = 0;
+    // 시각을 어디서 받았나 (2026-12-22): 시스템 시각은 NTP, RTC, 직접 맞춤, 다시 켜기 전 것 중 하나
+    enum class ClkSrc : uint8_t { NONE, RTC, NTP, USER, KEPT };
+    ClkSrc   _clockSrc = ClkSrc::NONE;
+    uint32_t _ntpSeen = 0;
+    bool     _clockWarned = false;
     mutable DateTime _clkEdit = {};   // 메뉴에서 고치는 중인 시각
     uint32_t _secMs = 0;
     uint32_t _statusTextMs = 0;
@@ -309,14 +276,10 @@ private:
     void cancelEdit();
     void commitPos(uint32_t now);
     void commitTemp();
-    EditField tempField() const;
-    int16_t* tempFieldPtr(Settings& s, EditField f) const;
-    bool tempMode() const { return _item == Item::TEMP || _item == Item::VAR; }
-    bool vtDay(VtDay& d, const VarTempSettings& v) const;   // 오늘 해 시각 (시계가 없으면 false)
+    bool tempMode() const { return _item == Item::TEMP; }
 
     // 설정 메뉴
     void enterMenu(uint32_t now);
-    void enterVarMenu(uint32_t now);
     void exitMenu();
     void menuShort(uint32_t now);
     void menuSteps(const int8_t* dirs, const uint32_t* gaps, uint8_t n, uint32_t now);
@@ -401,11 +364,10 @@ private:
     // 평소 화면
     Item     _item = Item::SYNC;
     bool     _tempFallback = false;      // 온도 센서가 없어 잠시 수동으로 와 있음
-    uint8_t  _savedItem = SAVED_VAR;
+    uint8_t  _savedItem = SAVED_TEMP;
     int8_t   _modeSent = -1;      // 제어 쪽에 알린 모드 (TEMP_MODE_*)
     bool     _editTemp = false;
     int16_t  _editSetT = 0;
-    EditField _editField = EF_NONE;
     bool     _editPos = false;
     uint8_t  _editMask = 0;       // 입력 중인 창 (비트 0, 1)
     pct_t    _edit[2] = { 0, 0 };
@@ -421,9 +383,6 @@ private:
     // 설정 메뉴
     Level    _lv = Level::TOP;
     uint8_t  _top = 0;
-    bool     _menuDirect = false;   // 변온관리에서 바로 들어옴: BACK이면 메뉴를 나간다
-    mutable uint32_t _sunDayNo = 0xFFFFFFFF;   // 오늘 계산한 일출·일몰 (메뉴 표시용, 하루 한 번 계산)
-    mutable VtDay _sunDay = {};
     ListKind _list = ListKind::WIN;
     uint8_t  _listWin = 0;
     uint8_t  _idx = 0;
@@ -473,6 +432,7 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
     syncClock(millis());
     Store::rawBegin();
     Store::logBegin();
+    Store::wxBegin();
     logBoot();
     {
         char token[64];
@@ -508,8 +468,9 @@ void Ui::begin(Model model, const Settings& s, const ErrorLog& log, uint16_t boo
         }
     }
     // 마지막으로 고른 항목으로 시작한다. 수동이었으면 수동으로 (스펙 7절)
-    _savedItem = Store::loadUiItem(SAVED_VAR);
-    _item = _savedItem == SAVED_TEMP ? Item::TEMP : (_savedItem == SAVED_VAR ? Item::VAR : Item::SYNC);
+    _savedItem = Store::loadUiItem(SAVED_TEMP);
+    if (_savedItem != SAVED_SYNC) _savedItem = SAVED_TEMP;        // 옛 변온관리(2)는 자동으로
+    _item = _savedItem == SAVED_TEMP ? Item::TEMP : Item::SYNC;
     sendMode();
     ControlTask::getStatus(_st);
     _seenEvents = _st.eventCount;
@@ -549,7 +510,7 @@ void Ui::logBoot() {
         DateTime t = Clock::fromSeconds(last);
         ActLog::add(ActLog::SYS, "마지막 온도 기록: %04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
     }
-    if (!_clockOk) ActLog::add(ActLog::SYS, "시계 없음 (RTC %s)", _rtc.present() ? "시각 잃음" : "응답 없음");
+    if (!_clockOk) ActLog::add(ActLog::SYS, "시계 없음 (RTC %s, NTP 기다림). 제어는 시계 없이 그대로", _rtc.present() ? "시각 잃음" : "없음");
     if (!_lcd.ok()) ActLog::add(ActLog::SYS, "화면 응답 없음");
     for (uint8_t i = 0; i < 2; i++) {
         const WindowSettings& w = _s.win[i];
@@ -802,25 +763,118 @@ static int16_t posPct(const WindowStatus& w) {
     return (int16_t)SettingsRules::pctFromPos(w.pos, w.home, w.maxPos);
 }
 
-// RTC를 읽어 시계를 맞춘다. 켤 때와 1시간마다. 읽지 못하면 하던 대로 보드 시간으로 센다
+// 시계 (2026-12-22): ESP32 시스템 시각을 쓴다. NTP(네트워크 태스크)가 맞추고, 전원을 켠 뒤 아직 없으면 RTC에서 넣는다.
+// 시계가 없어도 제어는 똑같이 돈다 (기록 시각만 "켠 뒤 초"). 켤 때와 10초마다
 void Ui::syncClock(uint32_t now) {
     _clockSyncMs = now;
     DateTime t;
     bool was = _clockOk;
-    if (_rtc.read(t)) {
-        _clockOk = true;
-        uint32_t rtc = Clock::toSeconds(t);
-        int32_t off = was ? (int32_t)(rtc - (_clockBase + (now - _clockMs) / 1000)) : 0;
-        _clockBase = rtc;
-        _clockMs = now;
-        ActLog::setClock(_clockBase, _clockMs);
-        if (off > 5 || off < -5) ActLog::add(ActLog::SYS, "RTC와 %ld초 달라 다시 맞춤", (long)off);
-        if (!was) Serial.printf("[clock] RTC %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    uint32_t ntpN = SysClock::ntpCount();
+    if (!SysClock::read(t)) {
+        // 시스템 시각이 없음 (전원을 켬): RTC가 있으면 넣는다
+        if (_rtc.present() && _rtc.read(t) && SysClock::write(t)) {
+            _clockSrc = ClkSrc::RTC;
+            Serial.printf("[clock] RTC %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        }
+        if (!SysClock::read(t)) {
+            if (!was && !_clockWarned) {
+                _clockWarned = true;
+                Serial.println("[clock] not set: waits for NTP (WiFi), RTC, SETUP > CLOCK or 'time YYYY-MM-DD HH:MM'");
+            }
+            return;                                   // 한 번 맞췄으면 보드 시간으로 이어 센다
+        }
+    } else if (!was && _clockSrc == ClkSrc::NONE) {
+        _clockSrc = ntpN ? ClkSrc::NTP : ClkSrc::KEPT;   // 소프트웨어로 다시 켜면 시각이 이어진다
+    }
+    uint32_t sys = Clock::toSeconds(t);
+    int32_t off = was ? (int32_t)(sys - (_clockBase + (now - _clockMs) / 1000)) : 0;
+    _clockOk = true;
+    _clockBase = sys;
+    _clockMs = now;
+    ActLog::setClock(_clockBase, _clockMs);
+    if (!was && _clockSrc != ClkSrc::USER) ActLog::add(ActLog::SYS, "시계 맞춤:%s", clockSrcText());
+    if (ntpN != _ntpSeen) {
+        bool first = _ntpSeen == 0;
+        _ntpSeen = ntpN;
+        _clockSrc = ClkSrc::NTP;
+        if (first) {
+            ActLog::add(ActLog::SYS, "NTP로 시계 맞춤 (%ld초 차이)", (long)off);
+            Serial.printf("[clock] NTP %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        }
+        // RTC가 있으면 NTP 시각으로 고친다 (2초 넘게 다를 때만, I2C를 덜 쓰게)
+        DateTime r;
+        if (_rtc.present()) {
+            bool ok = _rtc.read(r);
+            int32_t d = ok ? (int32_t)(Clock::toSeconds(r) - sys) : 9999;
+            if ((d > 2 || d < -2) && _rtc.write(t)) ActLog::add(ActLog::SYS, "RTC를 NTP 시각으로 고침 (%ld초 차이)", ok ? (long)d : 0L);
+        }
+    } else if (off > 5 || off < -5) {
+        ActLog::add(ActLog::SYS, "시계가 %ld초 달라 다시 맞춤", (long)off);
+    }
+}
+
+const char* Ui::clockSrcText() const {
+    switch (_clockSrc) {
+    case ClkSrc::NTP: return " (NTP)";
+    case ClkSrc::RTC: return " (RTC)";
+    case ClkSrc::USER: return " (직접 맞춤)";
+    case ClkSrc::KEPT: return " (다시 켜기 전 시각)";
+    default: return "";
+    }
+}
+
+// 기상 기록 (2026-12-22, 제어에는 쓰지 않음): 네트워크 태스크가 받은 것을 플래시에
+void Ui::wxTick() {
+    WxRec r;
+    if (!Net::takeWx(r)) return;
+    char t[160];
+    Wx::shortText(r, t, sizeof(t));
+    bool ok = Store::wxAppend(r);
+    if (ok) ActLog::add(ActLog::NET, "기상 기록: %s", t);
+    if (Dbg::on(Dbg::ACTION) || !ok) Serial.printf("[wx] %s%s\n", t, ok ? "" : " (not saved: same hour or flash)");
+}
+
+// /status 끝에 붙는 줄
+void Ui::wxStatusLine(char* out, size_t n) const {
+    WxRec r;
+    if (!Store::wxLast(r)) {
+        snprintf(out, n, "\n기상 기록 없음%s", Net::kmaKeySet() ? "" : " (기상청 키 없음: 예보만)");
         return;
     }
-    if (was) return;                          // 한 번 맞췄으면 보드 시간으로 이어 센다
-    if (!_rtc.present()) Serial.println("[clock] no RTC (DS3231 at 0x68): time not set");
-    else Serial.println("[clock] RTC time lost (battery?): set in SETUP > CLOCK or 'time YYYY-MM-DD HH:MM'");
+    char t[160];
+    Wx::shortText(r, t, sizeof(t));
+    snprintf(out, n, "\n기상(기록용) %s", t);
+}
+
+bool Ui::cmdWx(const char* arg, Out& o) {
+    uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 24;
+    if (hours == 0) hours = 24;
+    if (hours > 24u * 31 * Store::WX_MONTHS) hours = 24u * 31 * Store::WX_MONTHS;
+    WxRec last;
+    o.printf("[wx] %lu records, KMA key %s\n", (unsigned long)Store::wxCount(), Net::kmaKeySet() ? "set" : "none");
+    if (!Store::wxLast(last)) { o.println("[wx] end"); return true; }
+    uint32_t from = last.time > hours * 3600 ? last.time - hours * 3600 + 1 : 0;
+    o.printf("%s", Wx::csvHeader());
+    Store::wxEach(from, last.time, [](const WxRec& r, void* c) {
+        char b[160];
+        int k = Wx::csvLine(r, b, sizeof(b));
+        if (k > 0) ((Out*)c)->write(b, (size_t)k < sizeof(b) ? (size_t)k : sizeof(b) - 1);
+    }, &o);
+    o.println("[wx] end");
+    return true;
+}
+
+// 시스템 시각에 넣고, RTC가 있으면 RTC에도 (2026-12-22: RTC가 없어도 맞출 수 있다)
+bool Ui::setClockTo(const DateTime& t, const char* how) {
+    if (!SysClock::write(t)) return false;
+    if (!_rtc.present()) _rtc.begin();
+    bool rtc = _rtc.present() && _rtc.write(t);
+    ActLog::add(ActLog::USER, "시계 맞춤 (%s)%s", how, rtc ? "" : ", RTC 없음");
+    logFlush();                               // 전 시각으로 적을 줄을 먼저 쓴다
+    _clockOk = false;
+    _clockSrc = ClkSrc::USER;
+    syncClock(millis());
+    return true;
 }
 
 bool Ui::clockNow(uint32_t now, DateTime& t) const {
@@ -841,30 +895,6 @@ void Ui::printStamp(Out& o, uint32_t stamp) const {
     o.printf("%04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
 
-// 오늘의 해 시각 (변온관리, 2026-12-06). 계산한 일출·일몰은 하루 한 번만 계산하고 보정은 v로
-bool Ui::vtDay(VtDay& d, const VarTempSettings& v) const {
-    if (!_clockOk) return false;
-    uint32_t now = _clockBase + (millis() - _clockMs) / 1000;
-    uint32_t day = now / 86400;
-    if (day != _sunDayNo) { _sunDay = VarTempRules::dayTimes(now, v); _sunDayNo = day; }
-    d = _sunDay;
-    VarTempRules::applyShift(d, v);
-    return true;
-}
-
-static void hhmm(char* out, uint32_t secOfDay) {
-    snprintf(out, 8, "%02lu:%02lu", (unsigned long)(secOfDay / 3600 % 24), (unsigned long)(secOfDay / 60 % 60));
-}
-
-static const char* ventText(uint8_t st) {
-    switch (st) {
-    case VENT_RUN: return "환기 중";
-    case VENT_DONE: return "했음";
-    case VENT_SKIP: return "건너뜀";
-    default: return "기다림";
-    }
-}
-
 // 메뉴에서 시각 한 칸을 저장: 지금 시각에서 그 칸만 바꿔 RTC에 넣는다
 void Ui::saveClockField(uint32_t now) {
     DateTime t;
@@ -878,18 +908,14 @@ void Ui::saveClockField(uint32_t now) {
     }
     uint8_t dim = Clock::daysInMonth(t.year, t.month);
     if (t.day > dim) t.day = dim;
-    if (!_rtc.present()) _rtc.begin();
-    if (_rtc.write(t)) {
+    if (setClockTo(t, "메뉴")) {
         _clkEdit = t;
-        _clockOk = false;                     // 새로 읽어 맞춘다
-        syncClock(now);
         _snd.play(Snd::COMMIT);
-        ActLog::add(ActLog::USER, "시계 맞춤 (메뉴)");
         Serial.printf("[clock] set %04u-%02u-%02u %02u:%02u:%02u\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
         _lv = Level::LIST;
     } else {
         _snd.play(Snd::ERROR_BEEP);
-        message("NOT SAVED", "NO RTC", now, false, Level::LIST);
+        message("NOT SAVED", "BAD TIME", now, false, Level::LIST);
     }
 }
 
@@ -928,9 +954,9 @@ void Ui::logDecision(const TempRec& r) const {
         if (r.win[i] & 8) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u MOVE", (unsigned)(i + 1)); }
         if (r.win[i] & 16) { size_t n = strlen(jobs); snprintf(jobs + n, sizeof(jobs) - n, " W%u CLOSE", (unsigned)(i + 1)); }
     }
-    Serial.printf("[temp] why %u T %s set %s v %s/min P %s step %ss (now %.1f%%) wait %u%s ->%s\n",
+    Serial.printf("[temp] why %u T %s set %s v %s/min P %s step %ss (now %.1f%%) wait %u ->%s\n",
                   (unsigned)(r.b & 0xFF), T, st, v, P, s, (double)(r.uAvg * 100), (unsigned)(r.b >> 8),
-                  (r.flags & 8) ? " NIGHT" : "", jobs[0] ? jobs : " none");
+                  jobs[0] ? jobs : " none");
 }
 
 // 1초마다: 제어 태스크에 시각, 온도제어 30초 기록(플래시), 텔레그램 /status 글
@@ -939,7 +965,8 @@ void Ui::statsTick(uint32_t now) {
     if (now - _secMs < 1000) return;
     _secMs += 1000;
     if (now - _secMs > 5000) _secMs = now;    // 오래 밀렸으면(긴 출력 등) 따라잡지 않는다
-    if (now - _clockSyncMs >= 3600000UL) syncClock(now);
+    if (now - _clockSyncMs >= 10000UL) syncClock(now);   // 시스템 시각 읽기는 가볍다 (RTC는 없을 때만 읽음)
+    wxTick();
 
     int16_t pos1 = posPct(_st.win[0]), pos2 = posPct(_st.win[1]);
 
@@ -964,34 +991,15 @@ void Ui::statsTick(uint32_t now) {
         char when[24];
         if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
         else strcpy(when, "시계 없음");
-        uint8_t f = _st.temp.flags;
-        // 모드: 변온관리 [단계], 자동, 수동 (2026-12-06)
-        char mode[48];
-        if (_st.temp.mode == TEMP_MODE_MANUAL) strcpy(mode, "수동");
-        else if (_st.temp.mode == TEMP_MODE_VAR && _st.temp.vtStage != (uint8_t)VtStage::NONE)
-            snprintf(mode, sizeof(mode), "변온관리 [%s]", VarTempRules::stageName((VtStage)_st.temp.vtStage));
-        else if (_st.temp.mode == TEMP_MODE_VAR) strcpy(mode, "변온관리 (시계 없음: 설정 온도로)");
-        else strcpy(mode, "자동");
-        int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
-                 "속도 %s도/분, 그대로 두면 12분 뒤 %s도%s%s\n기록 %lu건 (30초)",
-                 PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, mode,
-                 _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused && _st.temp.vtStage == (uint8_t)VtStage::NONE ? " (메뉴)" : "",
-                 tt, st, p1, p2, vel, pr, (f & 8) ? ", 밤" : "",
+        const char* mode = _st.temp.mode == TEMP_MODE_MANUAL ? "수동" : "자동";
+        int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
+                 "속도 %s도/분, 그대로 두면 12분 뒤 %s도%s\n기록 %lu건 (30초)",
+                 PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, clockSrcText(), mode,
+                 _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused ? " (메뉴)" : "",
+                 tt, st, p1, p2, vel, pr,
                  (_st.temp.why >> 8) & 1 ? ", 창이 선 뒤 기다림" : ((_st.temp.why >> 8) & 2 ? ", 창 움직이는 중" : ""),
                  (unsigned long)Store::rawCount());
-        // 오늘 해 (보정), 변온관리면 환기 예정과 상태
-        VtDay sd;
-        if (k > 0 && (size_t)k < sizeof(t) && vtDay(sd, _s.vt)) {
-            char a[8], b[8], c[8], e[8];
-            hhmm(a, sd.rise); hhmm(b, sd.riseC); hhmm(c, sd.set); hhmm(e, sd.setC);
-            k += snprintf(t + k, sizeof(t) - k, "\n일출 %s (+%u분 %s) 일몰 %s (-%u분 %s)", a, (unsigned)_s.vt.riseMin, b,
-                          c, (unsigned)_s.vt.setMin, e);
-            if (_st.temp.mode == TEMP_MODE_VAR && k > 0 && (size_t)k < sizeof(t)) {
-                hhmm(a, sd.am); hhmm(b, sd.pm);
-                snprintf(t + k, sizeof(t) - k, "\n오전 환기 %s %s, 오후 환기 %s %s", a, ventText(_st.temp.vtAm), b,
-                         ventText(_st.temp.vtPm));
-            }
-        }
+        if (k > 0 && (size_t)k < sizeof(t)) wxStatusLine(t + k, sizeof(t) - k);   // 최근 기상 (기록용)
         Net::setStatusText(t);
     }
 }
@@ -1042,17 +1050,15 @@ bool Ui::command(const char* line, Out& o) {
         if (*arg) {
             DateTime t;
             if (!Clock::parse(arg, t)) { o.println("[clock] format: time YYYY-MM-DD HH:MM[:SS]"); return true; }
-            if (!_rtc.present()) _rtc.begin();
-            if (!_rtc.write(t)) { o.println("[clock] set FAILED: no RTC"); return true; }
-            ActLog::add(ActLog::USER, "시계 맞춤 (명령)");
-            logFlush();                           // 전 시각으로 적을 줄을 먼저 쓴다
-            _clockOk = false;
-            syncClock(now);
+            if (!setClockTo(t, "명령")) { o.println("[clock] set FAILED"); return true; }
+            now = millis();
         }
         DateTime t;
-        if (clockNow(now, t)) o.printf("[clock] %04u-%02u-%02u %02u:%02u:%02u (RTC %s)\n", t.year, t.month, t.day,
-                                            t.hour, t.minute, t.second, _rtc.present() ? "ok" : "not answering");
-        else o.printf("[clock] not set (RTC %s)\n", _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
+        if (clockNow(now, t)) o.printf("[clock] %04u-%02u-%02u %02u:%02u:%02u%s, RTC %s, NTP %s\n", t.year, t.month, t.day,
+                                            t.hour, t.minute, t.second, clockSrcText(), _rtc.present() ? "ok" : "none",
+                                            SysClock::ntpCount() ? "ok" : "not yet");
+        else o.printf("[clock] not set (RTC %s, NTP not yet). Works without a clock; records use time since boot\n",
+                      _rtc.present() ? (_rtc.stopped() ? "time lost" : "ok") : "none");
         return true;
     }
     if (strcmp(w, "wifi") == 0) {
@@ -1152,6 +1158,7 @@ bool Ui::command(const char* line, Out& o) {
         o.println("[log] end");
         return true;
     }
+    if (strcmp(w, "wx") == 0) return cmdWx(arg, o);
     if (strcmp(w, "raw") == 0) {
         // 온도제어 30초 기록 (2026-12-12). 칸은 README "온도제어 30초 기록". 24시간 약 40초 걸린다
         uint32_t hours = *arg ? (uint32_t)strtoul(arg, nullptr, 10) : 1;
@@ -1193,7 +1200,7 @@ bool Ui::command(const char* line, Out& o) {
 // ------------------------------------------------------------
 bool Ui::cmdHelp(const char* w, Out& o) const {
     if (strcmp(w, "status") == 0) {
-        o.println("/status - 지금 상태: 버전, 모드, 온도와 목표, 창 위치, 온도제어 개도, 해와 환기 시각");
+        o.println("/status - 지금 상태: 버전, 시각, 모드, 온도와 목표, 창 위치, 온도제어 예측, 최근 기상(기록용)");
     } else if (strcmp(w, "time") == 0) {
         o.println("/time - 보드 시각 보기\n/time 2026-12-15 16:00 - 시각 맞춤 (초는 0, :SS 붙여도 됨)");
     } else if (strcmp(w, "log") == 0) {
@@ -1203,6 +1210,10 @@ bool Ui::cmdHelp(const char* w, Out& o) const {
     } else if (strcmp(w, "raw") == 0) {
         o.printf("/raw - 온도제어 30초 기록 최근 1시간 CSV 파일\n/raw 24 - 최근 24시간 (최대 %lu)\n"
                  "칸 설명은 README \"온도제어 30초 기록\".\n", (unsigned long)(Store::RAW_CAP / Store::RAW_PER_HOUR));
+    } else if (strcmp(w, "wx") == 0) {
+        o.printf("/wx - 기상 기록 최근 24시간 CSV 파일\n/wx 72 - 최근 72시간 (최대 %u달)\n"
+                 "한 시간에 한 건: 기상청 ASOS 거창(284) 관측과 거창군 동네예보(남상면). 기록용이고 제어에는 쓰지 않습니다.\n"
+                 "칸 설명은 README \"기상 기록\".\n", (unsigned)Store::WX_MONTHS);
     } else if (strcmp(w, "err") == 0) {
         o.println("/err - 에러 기록 16건, 최근 것부터. * 는 확인하지 않은 것 (현장에서 엔코더를 짧게 눌러 확인)");
     } else if (strcmp(w, "wifi") == 0) {
@@ -1212,7 +1223,7 @@ bool Ui::cmdHelp(const char* w, Out& o) const {
     } else if (strcmp(w, "tg") == 0) {
         o.println("/tg - 봇 설정 보기\n바꾸기는 시리얼에서만: tg token 123456:ABC... | tg chat 123456789");
     } else if (strcmp(w, "mode") == 0) {
-        o.println("/mode - 지금 모드\n/mode var - 변온관리\n/mode auto - 자동 (설정 온도 하나)\n"
+        o.println("/mode - 지금 모드\n/mode auto - 자동 (설정 온도 하나)\n"
                   "/mode manual - 수동 (창이 스스로 움직이지 않음)");
     } else {
         return false;
@@ -1294,8 +1305,6 @@ static void unitText(char* out, size_t n, uint8_t fmt, int32_t v) {
 static const char* unitName(uint8_t fmt) {
     switch (fmt) {
     case F_TEMP: case F_OFFSET: return "도";
-    case F_MINP: case F_MINM: case F_MINUTES: return "분";
-    case F_OPEN: return "초";
     default: return "";
     }
 }
@@ -1325,9 +1334,9 @@ void Ui::cmdSet(const char* arg, Out& o) {
     while (*val == ' ') val++;
     if (!key[0] || strcmp(key, "?") == 0) {
         o.println("설정 (바꾸기: /set 항목 값, 항목 설명: /set 항목 ?)");
-        static const char* const HEAD[] = { "[온도]", "[변온관리]", "[소리]" };
-        static const ListKind LIST[] = { ListKind::TEMP, ListKind::VAR, ListKind::SOUND };
-        for (uint8_t g = 0; g < 3; g++) {
+        static const char* const HEAD[] = { "[온도]", "[소리]" };
+        static const ListKind LIST[] = { ListKind::TEMP, ListKind::SOUND };
+        for (uint8_t g = 0; g < 2; g++) {
             o.println(HEAD[g]);
             for (uint8_t i = 0; i < SET_KEY_COUNT; i++) {
                 if (SET_KEYS[i].list != LIST[g]) continue;
@@ -1375,8 +1384,7 @@ void Ui::cmdSet(const char* arg, Out& o) {
     }
     Settings tmp = _s;
     setFieldOf(r.list, r.win, tmp, r.idx, v);
-    bool valid = r.list == ListKind::VAR ? SettingsRules::validVar(tmp.vt)
-               : (r.list == ListKind::TEMP ? SettingsRules::validTemp(tmp.temp) && SettingsRules::validVentExp(tmp.ventExp) : true);
+    bool valid = r.list == ListKind::TEMP ? SettingsRules::validTemp(tmp.temp) && SettingsRules::validVentExp(tmp.ventExp) : true;
     if (!valid) {
         o.println("바꾸지 않음: 다른 설정과 맞지 않습니다.");
         setHelp(r, o);
@@ -1396,27 +1404,27 @@ void Ui::cmdSet(const char* arg, Out& o) {
 }
 
 void Ui::cmdMode(const char* arg, Out& o, uint32_t now) {
-    static const char* const NAME[] = { "변온관리", "자동", "수동" };
-    uint8_t cur = _item == Item::VAR ? 0 : (_item == Item::TEMP ? 1 : 2);
+    static const char* const NAME[] = { "자동", "수동" };
+    uint8_t cur = _item == Item::TEMP ? 0 : 1;
     if (!*arg) {
-        o.printf("지금 모드: %s\n바꾸기: /mode var | auto | manual\n", NAME[cur]);
+        o.printf("지금 모드: %s\n바꾸기: /mode auto | manual\n", NAME[cur]);
         return;
     }
     char a[12] = {};
     for (uint8_t i = 0; arg[i] && i < sizeof(a) - 1; i++) a[i] = (char)tolower((unsigned char)arg[i]);
-    int8_t next = !strcmp(a, "var") ? 0 : (!strcmp(a, "auto") ? 1 : (!strcmp(a, "manual") ? 2 : -1));
+    int8_t next = !strcmp(a, "auto") ? 0 : (!strcmp(a, "manual") ? 1 : -1);
     if (next < 0) {
         o.printf("모르는 모드: %s\n", arg);
         cmdHelp("mode", o);
         return;
     }
     if (next == cur) { o.printf("이미 %s 모드입니다.\n", NAME[cur]); return; }
-    if (next < 2 && !hasTemp()) {
-        o.println("바꾸지 않음: 온도 센서가 없어 변온관리와 자동은 쓸 수 없습니다.");
+    if (next == 0 && !hasTemp()) {
+        o.println("바꾸지 않음: 온도 센서가 없어 자동은 쓸 수 없습니다.");
         return;
     }
     ActLog::add(ActLog::USER, "%s: 모드 %s -> %s", _cmdSrc, NAME[cur], NAME[next]);
-    selectItem(next == 0 ? Item::VAR : (next == 1 ? Item::TEMP : Item::SYNC), true, now);
+    selectItem(next == 0 ? Item::TEMP : Item::SYNC, true, now);
     o.printf("모드: %s -> %s\n", NAME[cur], NAME[next]);
 }
 
@@ -1446,7 +1454,11 @@ void Ui::remoteCommand() {
     ActLog::add(ActLog::USER, "텔레그램 명령: %s", line);
     size_t cap = 8192;
     bool isLog = strncmp(line, "log", 3) == 0;
-    if (isLog || strncmp(line, "raw", 3) == 0) {
+    if (strncmp(line, "wx", 2) == 0) {
+        uint32_t hours = line[2] ? (uint32_t)strtoul(line + 2, nullptr, 10) : 24;
+        if (hours > Store::wxCount()) hours = Store::wxCount();
+        cap = (size_t)hours * 100 + 1024;
+    } else if (isLog || strncmp(line, "raw", 3) == 0) {
         if (isLog) {
             cap = Store::logBytes() + 8192;              // PSRAM이 8MB라 전체 크기로 잡는다
         } else {
@@ -1649,7 +1661,6 @@ void Ui::readInput(uint32_t now) {
         if (quiet) _wakeOnly = true;          // 이번 누름은 통째로 무시
     }
     // 누른 채 돌리기 (2026-11-26): 평소 화면에서는 돌리기로 보내지 않고 모드 선택에 쓴다.
-    // 누른 채 설정 메뉴로 들어갔으면(변온관리에서 왼쪽) 뗄 때까지 돌리기를 버린다
     if (down && _btnDown && n && !_wakeOnly && !_longFired && (_screen == Screen::MAIN || _pressTurned)) {
         _pressTurned = true;
         if (_screen == Screen::MAIN) onPressTurn(steps, n, now);
@@ -1670,7 +1681,7 @@ void Ui::readInput(uint32_t now) {
 }
 
 // 누른 채 돌리기: 같은 방향 PRESS_TURN_STEPS칸마다 한 칸 (2026-12-06).
-// 순서 변온관리 ↔ 자동 ↔ 수동(1+2). 한 번 누를 때 한 칸만 옮긴다 (누른 채 더 돌려도 건너가지 않음)
+// 순서 자동 ↔ 수동(1+2). 한 번 누를 때 한 칸만 옮긴다 (누른 채 더 돌려도 건너가지 않음)
 void Ui::onPressTurn(const EncStep* st, uint8_t n, uint32_t now) {
     if (_st.estop || !_st.bootDone) return;
     for (uint8_t i = 0; i < n; i++) {
@@ -1682,38 +1693,24 @@ void Ui::onPressTurn(const EncStep* st, uint8_t n, uint32_t now) {
     }
 }
 
-// 오른쪽(+): 변온관리 → 자동 → 수동. 왼쪽(−): 수동 → 자동 → 변온관리 → 설정 메뉴의 변온관리 부분
+// 오른쪽(+): 자동 → 수동. 왼쪽(−): 수동 → 자동. 끝에서 더 돌리면 소리만 (2026-12-22)
 void Ui::pressStep(int8_t dir, uint32_t now) {
-    static const char* const NAME[] = { "VAR TEMP", "AUTO", "MANUAL (1+2)" };
-    uint8_t cur = _item == Item::VAR ? 0 : (_item == Item::TEMP ? 1 : 2);
-    uint8_t next;
-    if (dir > 0) {
-        if (cur == 2) {
-            _snd.play(Snd::BUMP);
-            if (Dbg::on(Dbg::ACTION)) Serial.println("[enc] press+turn +: already manual");
-            return;
-        }
-        next = (uint8_t)(cur + 1);
-    } else {
-        if (cur == 0) {
-            // 변온관리에서 한 번 더 왼쪽: 설정의 변온관리 부분으로 (메뉴처럼 움직이는 중에는 들어가지 않는다)
-            if (anyMoving()) { _snd.play(Snd::ERROR_BEEP); return; }
-            _pressSwitched = true;
-            _snd.play(Snd::COMMIT);
-            if (Dbg::on(Dbg::ACTION)) Serial.println("[enc] press+turn -: SETUP > VAR TEMP");
-            enterVarMenu(now);
-            return;
-        }
-        next = (uint8_t)(cur - 1);
+    static const char* const NAME[] = { "AUTO", "MANUAL (1+2)" };
+    uint8_t cur = _item == Item::TEMP ? 0 : 1;
+    uint8_t next = dir > 0 ? 1 : 0;
+    if (next == cur) {
+        _snd.play(Snd::BUMP);
+        if (Dbg::on(Dbg::ACTION)) Serial.printf("[enc] press+turn %c: already %s\n", dir > 0 ? '+' : '-', NAME[cur]);
+        return;
     }
-    if (next < 2 && !hasTemp()) {
+    if (next == 0 && !hasTemp()) {
         _snd.play(Snd::BUMP);
         ActLog::add(ActLog::USER, "누른 채 돌리기: 온도 센서가 없어 모드를 바꾸지 않음");
         Serial.println("[enc] press+turn: no temp sensor");
         return;
     }
     ActLog::add(ActLog::USER, "누른 채 돌리기: 모드 %s", NAME[next]);
-    selectItem(next == 0 ? Item::VAR : (next == 1 ? Item::TEMP : Item::SYNC), true, now);
+    selectItem(next == 0 ? Item::TEMP : Item::SYNC, true, now);
     _pressSwitched = true;
     _snd.play(Snd::COMMIT);
     if (Dbg::on(Dbg::ACTION)) Serial.printf("[enc] press+turn %c: %s\n", dir > 0 ? '+' : '-', NAME[next]);
@@ -1828,14 +1825,13 @@ void Ui::ackOne() {
 }
 
 void Ui::sendMode() {
-    int8_t m = _item == Item::TEMP ? TEMP_MODE_AUTO : (_item == Item::VAR ? TEMP_MODE_VAR : TEMP_MODE_MANUAL);
+    int8_t m = _item == Item::TEMP ? TEMP_MODE_AUTO : TEMP_MODE_MANUAL;
     if (m == _modeSent) return;
-    Alert a = { m == TEMP_MODE_AUTO ? AlertType::MODE_AUTO : (m == TEMP_MODE_VAR ? AlertType::MODE_VAR : AlertType::MODE_MANUAL),
-                0xFF, Cause::NONE };
+    Alert a = { m == TEMP_MODE_AUTO ? AlertType::MODE_AUTO : AlertType::MODE_MANUAL, 0xFF, Cause::NONE };
     if (ControlTask::sendAlert(a)) {
         _modeSent = m;
-        ActLog::add(ActLog::SYS, "모드: %s", m == TEMP_MODE_AUTO ? "자동" : (m == TEMP_MODE_VAR ? "변온관리" : "수동"));
-        Serial.printf("[mode] %s\n", m == TEMP_MODE_AUTO ? "AUTO" : (m == TEMP_MODE_VAR ? "VAR TEMP" : "MANUAL"));
+        ActLog::add(ActLog::SYS, "모드: %s", m == TEMP_MODE_AUTO ? "자동" : "수동");
+        Serial.printf("[mode] %s\n", m == TEMP_MODE_AUTO ? "AUTO" : "MANUAL");
     }                                                       // 못 보냈으면 다음 주기에 다시
 }
 
@@ -1847,7 +1843,7 @@ void Ui::selectItem(Item it, bool user, uint32_t now) {
     sendMode();
     if (user) {
         _tempFallback = false;
-        uint8_t v = it == Item::TEMP ? SAVED_TEMP : (it == Item::VAR ? SAVED_VAR : SAVED_SYNC);
+        uint8_t v = it == Item::TEMP ? SAVED_TEMP : SAVED_SYNC;
         if (v != _savedItem && Store::saveUiItem(v)) _savedItem = v;
     }
 }
@@ -1903,7 +1899,7 @@ void Ui::mainShort(uint32_t now) {
     // 누른 채 돌리기로만 바꾼다 (2026-11-26 변경)
     Item next;
     switch (_item) {
-    case Item::TEMP: case Item::VAR: return;
+    case Item::TEMP: return;
     case Item::SYNC: next = Item::W1; break;
     case Item::W1:   next = Item::W2; break;
     default:         next = Item::SYNC; break;
@@ -1922,14 +1918,10 @@ void Ui::mainSteps(const int8_t* dirs, const uint32_t* gaps, uint8_t n, uint32_t
     uint8_t first = arming ? 1 : 0;
 
     if (tempMode()) {
-        // 설정 온도(자동) 또는 지금 단계의 온도(변온관리): 0.5도씩. 변온관리의 밤에는 바꿀 온도가 없다
+        // 설정 온도: 0.5도씩
         if (!_editTemp) {
-            EditField f = tempField();
-            if (f == EF_NONE) { _snd.play(Snd::BUMP); return; }
-            Settings tmp = _s;
-            _editField = f;
             _editTemp = true;
-            _editSetT = *tempFieldPtr(tmp, f);
+            _editSetT = _s.temp.setT;
         }
         for (uint8_t i = first; i < n; i++) {
             int32_t v = _editSetT + dirs[i] * 5;
@@ -1987,43 +1979,18 @@ void Ui::mainSteps(const int8_t* dirs, const uint32_t* gaps, uint8_t n, uint32_t
     else if (bumped) _snd.play(Snd::BUMP);
 }
 
-// 온도 화면에서 돌려 바꿀 값 (2026-12-06): 자동은 설정 온도, 변온관리는 지금 단계의 온도.
-// 아침과 오전 환기는 AM EARLY, 낮과 오후 환기는 DAY TEMP, 저녁은 EVE TEMP, 밤은 없음.
-// 시계가 없어 변온관리가 자동처럼 도는 동안은 설정 온도
-EditField Ui::tempField() const {
-    if (_item == Item::TEMP) return EF_SET;
-    switch ((VtStage)_st.temp.vtStage) {
-    case VtStage::MOR: case VtStage::AMV: return EF_AMEARLY;
-    case VtStage::DAY: case VtStage::PMV: return EF_DAY;
-    case VtStage::EVE: return EF_EVE;
-    case VtStage::NGT: return EF_NONE;
-    default: return EF_SET;
-    }
-}
-
-int16_t* Ui::tempFieldPtr(Settings& s, EditField f) const {
-    switch (f) {
-    case EF_AMEARLY: return &s.vt.amEarly;
-    case EF_DAY: return &s.vt.dayT;
-    case EF_EVE: return &s.vt.eveT;
-    default: return &s.temp.setT;
-    }
-}
-
 // 온도 입력 완료
 void Ui::commitTemp() {
     _editTemp = false;
-    int16_t* p = tempFieldPtr(_s, _editField);
+    int16_t* p = &_s.temp.setT;
     if (_editSetT != *p) {
-        static const char* const K[] = { "-", "설정 온도", "아침 온도(AM EARLY)", "낮 온도(DAY TEMP)", "저녁 온도(EVE TEMP)" };
         char a[12], b[12];
-        ActLog::add(ActLog::USER, "온도 화면: %s %s -> %s도", K[_editField], tenths(a, *p), tenths(b, _editSetT));
+        ActLog::add(ActLog::USER, "온도 화면: 설정 온도 %s -> %s도", tenths(a, *p), tenths(b, _editSetT));
         *p = _editSetT;
         Store::saveSettings(_s);
         pushSettings(0, 0);
         _snd.play(Snd::COMMIT);
-        static const char* const N[] = { "-", "T SET", "AM EARLY", "DAY TEMP", "EVE TEMP" };
-        Serial.printf("[set] saved %s = %d.%d (temp screen)\n", N[_editField], _editSetT / 10, _editSetT % 10);
+        Serial.printf("[set] saved T SET = %d.%d (temp screen)\n", _editSetT / 10, _editSetT % 10);
     }
 }
 
@@ -2068,7 +2035,7 @@ void Ui::mainTick(uint32_t now) {
     // 센서가 없어 수동으로 와 있었으면, 센서가 돌아왔을 때 저장된 모드로 되돌린다 (2026-12-12)
     else if (_tempFallback && hasTemp()) {
         _tempFallback = false;
-        selectItem(_savedItem == SAVED_TEMP ? Item::TEMP : (_savedItem == SAVED_VAR ? Item::VAR : Item::SYNC), false, now);
+        selectItem(_savedItem == SAVED_TEMP ? Item::TEMP : Item::SYNC, false, now);
     }
 
     // 입력 확정: 2초 동안 변경 없음
@@ -2120,8 +2087,8 @@ void Ui::bigDecimal(int8_t digit) {
 }
 
 // 온도 화면 (2026-12-06 변경): 큰 숫자는 현재 온도(돌려 바꾸는 동안만 바꾸는 목표), 단위는 쓰지 않는다.
-// 윗줄 7~11칸 [단계] (자동이면 [---]), 13~15칸 남은 초: 움직이는 중은 이동 끝까지, 환기로 열어 둔 동안은
-// 닫을 때까지, 쉬는 중은 다음 판단까지 (멈춘 동안은 비움). 아랫줄 11~15칸 →목표 (밤은 비움)
+// 윗줄 7~11칸 [---] (변온관리 단계 자리, 2026-12-22에 지움), 13~15칸 남은 초: 움직이는 중은 이동 끝까지,
+// 쉬는 중은 다음 판단까지 (멈춘 동안은 비움). 아랫줄 11~15칸 →목표
 void Ui::drawBig() {
     useGlyphs(Glyphs::BIG);
     char r0[17], r1[17];
@@ -2140,9 +2107,8 @@ void Ui::drawBig() {
     int32_t secs = Fmt::SECS_NONE;
     if (remain == -2) secs = Fmt::SECS_UNKNOWN;                  // 원점을 잡는 중처럼 남은 시간을 모름
     else if (remain >= 0) secs = remain;
-    else if (_st.temp.ventLeftS != VENT_LEFT_NONE) secs = _st.temp.ventLeftS;
     else if (valid && !_st.temp.paused) secs = _st.temp.nextS;
-    const char* stage = _item == Item::VAR ? VarTempRules::stageName((VtStage)_st.temp.vtStage) : "---";
+    const char* stage = "---";
     int16_t target = _editTemp ? _editSetT : _st.temp.target;
     Fmt::bigRight(r0, r1, stage, secs, target, _st.win[0].resync || _st.win[1].resync);
     _lcd.setLine(0, r0);
@@ -2248,20 +2214,9 @@ void Ui::enterMenu(uint32_t now) {
     _screen = Screen::MENU;
     _lv = Level::TOP;
     _top = 0;
-    _menuDirect = false;
     _lastInputMs = now;
     Alert a = { AlertType::MENU_ENTER, 0xFF, Cause::NONE };
     ControlTask::sendAlert(a);
-}
-
-// 변온관리에서 누른 채 왼쪽: 설정의 변온관리 부분으로 바로. BACK이면 메뉴를 나가 온도 화면으로 (2026-12-06)
-void Ui::enterVarMenu(uint32_t now) {
-    enterMenu(now);
-    _top = TOP_VAR;
-    _list = ListKind::VAR;
-    _idx = 0;
-    _lv = Level::LIST;
-    _menuDirect = true;
 }
 
 void Ui::exitMenu() {
@@ -2269,7 +2224,6 @@ void Ui::exitMenu() {
     _menuTimeout = false;
     _screen = Screen::MAIN;
     _lv = Level::TOP;
-    _menuDirect = false;
     Alert a = { AlertType::MENU_EXIT, 0xFF, Cause::NONE };
     ControlTask::sendAlert(a);
 }
@@ -2301,7 +2255,6 @@ uint8_t Ui::listCount() const {
     case ListKind::TEMP: return T_COUNT;
     case ListKind::HW:   return HW_COUNT;
     case ListKind::CLOCK: return C_COUNT;
-    case ListKind::VAR:  return V_COUNT;
     default:             return S_COUNT;
     }
 }
@@ -2312,31 +2265,11 @@ const FieldDef& Ui::fieldOf(ListKind k, uint8_t i) {
     case ListKind::TEMP: return TEMP_FIELDS[i];
     case ListKind::HW:   return HW_FIELDS[i];
     case ListKind::CLOCK: return CLOCK_FIELDS[i];
-    case ListKind::VAR:  return VAR_FIELDS[i];
     default:             return SOUND_FIELDS[i];
     }
 }
 
 int32_t Ui::getFieldOf(ListKind k, uint8_t win, const Settings& s, uint8_t i) const {
-    if (k == ListKind::VAR) {
-        const VarTempSettings& v = s.vt;
-        switch (i) {
-        case V_RISE: return v.riseMin;
-        case V_SET: return v.setMin;
-        case V_AM: return v.amMin;
-        case V_AMEARLY: return v.amEarly;
-        case V_AMOPEN: return v.amOpenS;
-        case V_AMDROP: return v.amDrop;
-        case V_AMHOLD: return v.amHoldMin;
-        case V_DAY: return v.dayT;
-        case V_PM: return v.pmMin;
-        case V_PMOPEN: return v.pmOpenS;
-        case V_PMDROP: return v.pmDrop;
-        case V_PMHOLD: return v.pmHoldMin;
-        case V_EVE: return v.eveT;
-        default: return v.minT;
-        }
-    }
     if (k == ListKind::CLOCK) {
         switch (i) {
         case C_YEAR: return _clkEdit.year;
@@ -2383,26 +2316,6 @@ int32_t Ui::getFieldOf(ListKind k, uint8_t win, const Settings& s, uint8_t i) co
 }
 
 void Ui::setFieldOf(ListKind k, uint8_t win, Settings& s, uint8_t i, int32_t v) const {
-    if (k == ListKind::VAR) {
-        VarTempSettings& t = s.vt;
-        switch (i) {
-        case V_RISE: t.riseMin = (uint8_t)v; break;
-        case V_SET: t.setMin = (uint8_t)v; break;
-        case V_AM: t.amMin = (uint8_t)v; break;
-        case V_AMEARLY: t.amEarly = (int16_t)v; break;
-        case V_AMOPEN: t.amOpenS = (uint8_t)v; break;
-        case V_AMDROP: t.amDrop = (int16_t)v; break;
-        case V_AMHOLD: t.amHoldMin = (uint8_t)v; break;
-        case V_DAY: t.dayT = (int16_t)v; break;
-        case V_PM: t.pmMin = (uint8_t)v; break;
-        case V_PMOPEN: t.pmOpenS = (uint8_t)v; break;
-        case V_PMDROP: t.pmDrop = (int16_t)v; break;
-        case V_PMHOLD: t.pmHoldMin = (uint8_t)v; break;
-        case V_EVE: t.eveT = (int16_t)v; break;
-        default: t.minT = (int16_t)v; break;
-        }
-        return;
-    }
     if (k == ListKind::CLOCK) {
         switch (i) {
         case C_YEAR: _clkEdit.year = (uint16_t)v; break;
@@ -2493,33 +2406,6 @@ void Ui::fmtFieldOf(ListKind k, uint8_t win, char* out, uint8_t i, int32_t v) co
         strcpy(out, v ? "USED" : "NONE"); break;
     case F_NUM:
         snprintf(out, 16, "%ld", (long)v); break;
-    case F_MINP:
-    case F_MINM: {
-        // 기준: 일출 보정은 계산한 일출, 일몰 보정은 계산한 일몰, 오전 환기는 보정 일출, 오후 환기는 보정 일몰
-        int n = snprintf(out, 16, "%c%ldm", f.fmt == F_MINP ? '+' : '-', (long)v);
-        VtDay d;
-        if (vtDay(d, _s.vt)) {
-            uint32_t base = i == V_RISE ? d.rise : (i == V_SET ? d.set : (i == V_AM ? d.riseC : d.setC));
-            uint32_t at = f.fmt == F_MINP ? base + (uint32_t)v * 60 : (base > (uint32_t)v * 60 ? base - (uint32_t)v * 60 : 0);
-            snprintf(out + n, 16 - n, " %02lu:%02lu", (unsigned long)(at / 3600 % 24), (unsigned long)(at / 60 % 60));
-        }
-        break;
-    }
-    case F_OPEN: {
-        // home에서 v초 연 위치를 창마다 백분율로 (상승 시간이 달라 서로 다르다)
-        int n = snprintf(out, 16, "%lds", (long)v);
-        for (uint8_t w = 0; w < 2 && n < 15; w++) {
-            const WindowStatus& ws = _st.win[w];
-            if (ws.maxPos <= ws.home) { n += snprintf(out + n, 16 - n, "%s--", w ? "/" : " "); continue; }
-            cs_t at = ws.home + (cs_t)v * 100;
-            if (at > ws.maxPos) at = ws.maxPos;
-            pct_t p = SettingsRules::pctFromPos(at, ws.home, ws.maxPos);
-            n += snprintf(out + n, 16 - n, "%s%d%%", w ? "/" : " ", (p + 5) / 10);
-        }
-        break;
-    }
-    case F_MINUTES:
-        snprintf(out, 16, "%ldm", (long)v); break;
     default:
         strcpy(out, v ? "ON" : "OFF"); break;
     }
@@ -2581,12 +2467,6 @@ void Ui::saveField(uint32_t now) {
             return;
         }
         if (timeField && getField(_s, _idx) != _val) times = (uint8_t)(1 << w);
-    } else if (_list == ListKind::VAR) {
-        if (!SettingsRules::validVar(tmp.vt)) {
-            _snd.play(Snd::ERROR_BEEP);
-            message("NOT SAVED", "OUT OF RANGE", now, false, Level::EDIT);
-            return;
-        }
     } else if (_list == ListKind::TEMP || _list == ListKind::HW) {
         if (!SettingsRules::validTemp(tmp.temp) || !SettingsRules::validVentExp(tmp.ventExp)) {
             _snd.play(Snd::ERROR_BEEP);
@@ -2652,23 +2532,21 @@ void Ui::menuShort(uint32_t now) {
             _list = ListKind::WIN; _listWin = (uint8_t)(_top - 1); _idx = 0; _lv = Level::LIST; break;
         case 3: _idx = 0; _lv = Level::CAL_SELECT; break;
         case 4: _list = ListKind::TEMP; _idx = 0; _lv = Level::LIST; break;
-        case TOP_VAR: _list = ListKind::VAR; _idx = 0; _lv = Level::LIST; break;
-        case 6: _page = 0; _lv = Level::DIAG; break;
-        case 7: _list = ListKind::SOUND; _idx = 0; _lv = Level::LIST; break;
-        case 8: _page = 0; _lv = Level::LOG; break;
-        case 9: _page = 0; _lv = Level::INFO; break;
-        case 10:
+        case 5: _page = 0; _lv = Level::DIAG; break;
+        case 6: _list = ListKind::SOUND; _idx = 0; _lv = Level::LIST; break;
+        case 7: _page = 0; _lv = Level::LOG; break;
+        case 8: _page = 0; _lv = Level::INFO; break;
+        case 9:
             // 지금 시각에서 시작한다 (RTC가 없거나 맞춘 적이 없으면 2026-01-01 00:00)
             if (!clockNow(millis(), _clkEdit)) _clkEdit = { 2026, 1, 1, 0, 0, 0 };
             _list = ListKind::CLOCK; _idx = 0; _lv = Level::LIST; break;
-        case 11: _page = 0; _lv = Level::WIFI; break;
+        case 10: _page = 0; _lv = Level::WIFI; break;
         default: exitMenu(); break;
         }
         break;
     case Level::LIST:
         if (_idx >= listCount()) {                                  // BACK
-            if (_menuDirect) exitMenu();                            // 변온관리에서 바로 들어왔으면 온도 화면으로
-            else _lv = Level::TOP;
+            _lv = Level::TOP;
             break;
         }
         _val = getField(_s, _idx);
@@ -2841,7 +2719,6 @@ void Ui::drawMenu() {
                            : (_list == ListKind::CLOCK ? "CLK " : "");
         if (_idx >= listCount()) {
             const char* title = _list == ListKind::WIN ? (_listWin == 0 ? "WINDOW 1" : "WINDOW 2")
-                              : _list == ListKind::VAR ? "VAR TEMP"
                               : (_list == ListKind::TEMP ? "TEMP CONTROL"
                               : (_list == ListKind::HW ? "HARDWARE"
                               : (_list == ListKind::CLOCK ? "CLOCK" : "SOUND")));
@@ -2956,13 +2833,13 @@ void Ui::drawMenu() {
             Fmt::amps(d, w.overloadDnMa);
             snprintf(l1, sizeof(l1), "%s ^%s v%s", m, u, d);
         } else if (_page == 4) {
-            // 마지막 동작 (2026-12-22): "W14 40.0% G" 이유 번호, 목표 환기량, G 선 뒤 기다림, M 움직이는 중, 밤이면 N
+            // 마지막 동작 (2026-12-22): "W14 40.0% G" 이유 번호, 목표 환기량, G 선 뒤 기다림, M 움직이는 중
             header(l0, "DIAG MOVE", 5, pages);
             char s[10];
             fmtFixed(s, sizeof(s), _st.temp.step, 10, false);
             uint8_t w = (uint8_t)(_st.temp.why >> 8);
-            snprintf(l1, sizeof(l1), "W%u %s%%%s%s", (unsigned)(_st.temp.why & 0xFF), s,
-                     (w & 1) ? " G" : ((w & 2) ? " M" : ""), (_st.temp.flags & 8) ? " N" : "");
+            snprintf(l1, sizeof(l1), "W%u %s%%%s", (unsigned)(_st.temp.why & 0xFF), s,
+                     (w & 1) ? " G" : ((w & 2) ? " M" : ""));
         } else {
             // 속도와 예측 (2026-12-22): "V+0.123 P25.68", P는 그대로 두면 12분 뒤, 6분 모이기 전은 -
             header(l0, "DIAG TEMP", 4, pages);
