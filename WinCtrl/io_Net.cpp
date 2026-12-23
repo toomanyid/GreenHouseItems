@@ -473,9 +473,9 @@ static bool ota(NetworkClientSecure& cli, const char* token, const TgMsg& m, cha
 
 static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
     send(cli, token, chat,
-         "WinCtrl 봇. 명령 뒤에 ? 를 붙이면 쓰는 법이 나옵니다 (예: /log ?, /set set ?)\n"
+         "WinCtrl 봇. 명령 뒤에 ? 를 붙이면 쓰는 법이 나옵니다 (예: /log ?, /set tmp ?)\n"
          "/status - 지금 상태\n"
-         "/set - 설정 보기. /set set 25.0 처럼 바꿈 (온도, 소리만)\n"
+         "/set - 설정 보기. /set tmp 25.0 처럼 바꿈 (온도, 소리만)\n"
          "/mode - 모드 보기. /mode auto | manual\n"
          "/err - 에러 기록 (최근 것부터, * 확인 안 함)\n"
          "/time - 시각. /time 2026-12-05 16:00 처럼 맞춤\n"

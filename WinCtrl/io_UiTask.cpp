@@ -136,7 +136,7 @@ struct SetKey {
     const char* desc;        // /set 키 ? 에 보일 설명
 };
 const SetKey SET_KEYS[] = {
-    { "set",     ListKind::TEMP, T_SET,     true,  "설정 온도",        "자동 모드의 목표 온도" },
+    { "tmp",     ListKind::TEMP, T_SET,     true,  "설정 온도",        "자동 모드의 목표 온도" },
     { "t4",      ListKind::TEMP, T_4,       true,  "4mA 온도",         "온도 센서 4mA일 때 온도 (센서 환산)" },
     { "t20",     ListKind::TEMP, T_20,      true,  "20mA 온도",        "온도 센서 20mA일 때 온도 (센서 환산)" },
     { "offset",  ListKind::TEMP, T_OFFSET,  true,  "온도 보정",        "읽은 온도에 더하는 값" },
