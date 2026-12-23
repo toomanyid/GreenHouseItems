@@ -119,6 +119,8 @@ uint8_t TempRegulator::step10(uint32_t now, uint32_t dtMs, uint32_t clockS, floa
     if (!paused) {
         emg = _histN > _r.emgSteps && _hist[0] - _hist[_r.emgSteps] <= -_r.emgDrop;
         n = decide(now, emg, v, jobs);
+        // 명령을 냈으면 움직인 것으로 본다: 10초 안에 끝나는 짧은 이동도 다음 단계에서 "섰다"로 보여 선 뒤 기다림이 걸린다 (01.12)
+        if (n) _wasMoving = true;
     }
     _rec.dtMs = (uint16_t)dtMs;
     fillRec(now, clockS, Tm, uAvg, paused, emg && _why == TrWhy::EMERGENCY, v, jobs, n);
@@ -222,9 +224,13 @@ uint8_t TempRegulator::decide(uint32_t now, bool emg, const WinView v[2], Job jo
     static const float DU[] = { -0.30f, -0.20f, -0.10f, -0.05f, 0.05f, 0.10f, 0.20f, 0.30f };
     float u = _uNow;
     float keep = cost(u, nullptr), best = keep, bu = u, bEnd = _pred;
+    // 그대로 둔 12분 예측(_pred)이 이미 위 경계 이하면 더 열지 않고, 아래 경계 이상이면 더 닫지 않는다 (01.12).
+    // 긴급(빨리 떨어짐)일 때 닫기는 그대로 둔다
+    const bool canOpen = _pred > _set + _r.band, canClose = emg || _pred < L;
     for (float du : DU) {
         float un = clampf(u + du, 0, 1);
         if (fabsf(un - u) < _r.minDu) continue;
+        if ((un > u && !canOpen) || (un < u && !canClose)) continue;
         float end;
         float c = cost(un, &end);
         if (c < best) { best = c; bu = un; bEnd = end; }

@@ -7,6 +7,7 @@
 #include "../../ctl_Safety.h"
 #include "../../app_TempConv.h"
 #include "../../app_Dispatcher.h"
+#include "../../app_TempRegulator.h"
 #include "../sim_window.h"
 #include "../../Settings.h"
 #include "../../Clock.h"
@@ -1019,7 +1020,45 @@ static void test_dispatcher_temp_lost_stops() {
     CHECK(st.temp.found && st.temp.valid && st.temp.temp == 250);
 }
 
+// ------------------------------------------------------------
+// 온도제어 01.12: (가) 10초 안에 끝난 짧은 이동 뒤에도 60초 기다림, (나) 그대로 둔 예측이 범위 안이면 더 열지 않음
+static TempRegulator::WinView rwin(cs_t pos) {
+    TempRegulator::WinView w = { true, PosState::VALID, pos, 3500, 16973, false };
+    return w;
+}
+
+static void test_regulator_gap_and_limit() {
+    TrParams p;
+    // (가) 닫힌(home) 창, 온도가 분당 0.2도 오름 → 연다. 다음 단계에서는 이미 선 창(움직임을 못 봄)
+    TempRegulator r; r.begin(p); r.setSetpoint(150);
+    TempRegulator::WinView w[2] = { rwin(3500), rwin(3500) };
+    Job j[2]; uint32_t t = 0; uint8_t n = 0; int k = 0;
+    for (; k < 60 && !n; k++) { t += 10000; n = r.step10(t, 10000, 0, 14.0f + 0.2f * k / 6.0f, 0, false, w, j); }
+    CHECK(n > 0 && j[0].target > 3500);
+    w[0].pos = w[1].pos = j[0].target;
+    for (int s = 0; s < 5; s++, k++) {                    // 50초: 기다림
+        t += 10000;
+        CHECK(r.step10(t, 10000, 0, 14.0f + 0.2f * k / 6.0f, 0, false, w, j) == 0);
+        CHECK(((r.lastRec().b >> 8) & 1) == 1);
+    }
+    for (int s = 0; s < 2; s++, k++) { t += 10000; r.step10(t, 10000, 0, 14.0f + 0.2f * k / 6.0f, 0, false, w, j); }
+    CHECK(((r.lastRec().b >> 8) & 1) == 0);               // 60초 뒤에는 기다리지 않는다
+
+    // (나) 지금은 위 경계보다 높지만, 막 연 창(효과가 아직 안 옴) 때문에 그대로 둔 예측은 범위 안 → 더 열지 않는다
+    TempRegulator q; q.begin(p); q.setSetpoint(150);
+    TempRegulator::WinView c[2] = { rwin(3500), rwin(3500) };
+    c[0].eligible = c[1].eligible = false;                // 모으는 동안은 움직이지 않게
+    t = 0; n = 0;
+    for (k = 0; k < 36; k++) { t += 10000; q.step10(t, 10000, 0, 15.0f + 0.1f * k / 6.0f, 0, false, c, j); }
+    TempRegulator::WinView o[2] = { rwin(3500 + 1347), rwin(3500 + 1347) };   // 10%, 01.11은 여기서 20%로 더 열었다
+    for (int s = 0; s < 9; s++, k++) { t += 10000; n |= q.step10(t, 10000, 0, 15.0f + 0.1f * k / 6.0f, 0, false, o, j); }
+    CHECK(q.T() > 15.5f);
+    CHECK(q.P() <= 15.5f);
+    CHECK(n == 0);
+}
+
 int main() {
+    RUN(test_regulator_gap_and_limit);
     RUN(test_dispatcher_find_at_boot);
     RUN(test_dispatcher_find_after_estop);
     RUN(test_dispatcher_estop_chatter);
