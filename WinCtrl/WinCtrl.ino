@@ -50,7 +50,7 @@ void setup() {
     Serial.begin(115200);
     delay(300);
     Net::bootCheck();   // 텔레그램 업데이트 뒤 시험: 되풀이해 죽으면 이전 펌웨어로 (2026-12-05)
-    Serial.printf("\n[boot] %s %02u.%02u  build %s %s\n",
+    Serial.printf("\n[boot] %s %02u.%02u " FW_VARIANT "  build %s %s\n",
                   PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
 
     // 모델 구분 점퍼: 열림(HIGH) 300W, GND(LOW) 50W

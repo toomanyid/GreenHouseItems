@@ -986,7 +986,7 @@ void Ui::statsTick(uint32_t now) {
         if (rtc) snprintf(when, sizeof(when), "%04u-%02u-%02u %02u:%02u", d.year, d.month, d.day, d.hour, d.minute);
         else strcpy(when, "시계 없음");
         const char* mode = _st.temp.mode == TEMP_MODE_MANUAL ? "수동" : "자동";
-        int k = snprintf(t, sizeof(t), "%s %02u.%02u (%s %s)\n%s%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
+        int k = snprintf(t, sizeof(t), "%s %02u.%02u " FW_VARIANT " (%s %s)\n%s%s\n모드 %s%s\n온도 %s / 목표 %s\n창1 %s%% 창2 %s%%\n"
                  "속도 %s도/분, 그대로 두면 12분 뒤 %s도%s\n기록 %lu건 (30초)",
                  PRODUCT_NAME, FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__, when, clockSrcText(), mode,
                  _st.temp.mode != TEMP_MODE_MANUAL && _st.temp.paused ? " (메뉴)" : "",

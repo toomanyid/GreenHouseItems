@@ -58,8 +58,14 @@ static void test_decide() {
     CHECK(decide(m, 111, 6000000) == TgAct::HELP);
     strcpy(m.text, "/status");
     CHECK(decide(m, 111, 6000000) == TgAct::STATUS);
-    m.hasFile = true; strcpy(m.fileName, "winctrl.bin"); m.fileSize = 600000;
+    m.hasFile = true; strcpy(m.fileName, "winctrl_bts_01.13.bin"); m.fileSize = 600000;
     CHECK(decide(m, 111, 6000000) == TgAct::OTA);
+    strcpy(m.fileName, "WinCtrl_BTS_01.14.BIN");                 // 대소문자는 가리지 않음
+    CHECK(decide(m, 111, 6000000) == TgAct::OTA);
+    // 다른 구성이나 이름 없는 펌웨어는 받지 않음 (2026-12-25)
+    const char* other[] = { "winctrl_mc_01.00.bin", "firmware.bin", "winctrl.bin", "winctrl_bts.bin", "winctrl_btsx_01.13.bin", "x_winctrl_bts_01.13.bin" };
+    for (const char* n : other) { strcpy(m.fileName, n); CHECK(decide(m, 111, 6000000) == TgAct::WRONG_FW); }
+    strcpy(m.fileName, "winctrl_bts_01.13.bin");
     CHECK(decide(m, 0, 6000000) == TgAct::TELL_ID);                // 주인이 없으면 파일도 받지 않음
     CHECK(decide(m, 222, 6000000) == TgAct::IGNORE);
     m.fileSize = 7000000;

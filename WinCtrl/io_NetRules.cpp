@@ -13,12 +13,19 @@ static bool endsWithBin(const char* s) {
         && tolower((unsigned char)e[3]) == 'n';
 }
 
+static bool startsWithNoCase(const char* s, const char* pre) {
+    for (; *pre; s++, pre++)
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pre)) return false;
+    return true;
+}
+
 TgAct decide(const TgMsg& m, int64_t owner, uint32_t maxSize) {
     if (m.chat == 0) return TgAct::IGNORE;
     if (owner == 0) return TgAct::TELL_ID;
     if (m.chat != owner) return TgAct::IGNORE;
     if (m.hasFile) {
         if (!endsWithBin(m.fileName) || m.fileSize < MIN_FW) return TgAct::BAD_FILE;
+        if (!startsWithNoCase(m.fileName, FW_PREFIX)) return TgAct::WRONG_FW;
         if (m.fileSize > maxSize) return TgAct::TOO_BIG;
         return TgAct::OTA;
     }

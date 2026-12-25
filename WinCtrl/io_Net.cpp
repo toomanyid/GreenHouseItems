@@ -484,7 +484,7 @@ static void help(NetworkClientSecure& cli, const char* token, int64_t chat) {
          "/wx - 기상 기록 CSV 파일 (기본 24시간, 기록용)\n"
          "/wifi - 와이파이와 텔레그램 상태\n"
          "/tg - 봇 설정 보기\n"
-         "펌웨어 .bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
+         "펌웨어 winctrl_" FW_VARIANT "_XX.XX.bin 파일을 보내면 받아서 바꾸고 다시 켭니다.\n"
          "와이파이, 봇 설정 바꾸기와 d1 d2 d3는 시리얼에서만.");
 }
 
@@ -592,6 +592,14 @@ static void pollBot(NetworkClientSecure& cli, const char* token, int64_t owner) 
     case TgAct::BAD_FILE:
         send(cli, token, m.chat, "펌웨어(.bin, 64KB 이상)가 아니어서 받지 않았습니다.");
         break;
+    case TgAct::WRONG_FW: {
+        char txt[200];
+        snprintf(txt, sizeof(txt), "이 보드의 펌웨어가 아니어서 받지 않았습니다: %s\n이 보드는 %sXX.XX.bin 파일만 받습니다.",
+                 m.fileName, NetRules::FW_PREFIX);
+        ActLog::add(ActLog::USER, "텔레그램 업데이트 거절(다른 구성): %s", m.fileName);
+        send(cli, token, m.chat, txt);
+        break;
+    }
     case TgAct::TOO_BIG:
         send(cli, token, m.chat, "파일이 펌웨어 칸보다 커서 받지 않았습니다.");
         break;
@@ -780,10 +788,10 @@ static void loop(void*) {
                     char txt[300];
                     if (s_rolledBack)
                         snprintf(txt, sizeof(txt), "업데이트한 펌웨어가 정상으로 확인되지 않아(죽었거나 %lu분 안에 텔레그램에 붙지 못함) "
-                                 "이전 펌웨어로 되돌렸습니다.\n지금: WIN CTRL %02u.%02u, build %s %s",
+                                 "이전 펌웨어로 되돌렸습니다.\n지금: WIN CTRL %02u.%02u " FW_VARIANT ", build %s %s",
                                  (unsigned long)(TRIAL_MS / 60000), FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__);
                     else
-                        snprintf(txt, sizeof(txt), "업데이트 뒤 켜졌습니다: WIN CTRL %02u.%02u, build %s %s%s",
+                        snprintf(txt, sizeof(txt), "업데이트 뒤 켜졌습니다: WIN CTRL %02u.%02u " FW_VARIANT ", build %s %s%s",
                                  FW_VERSION_MAJOR, FW_VERSION_MINOR, __DATE__, __TIME__,
                                  s_trial ? "\n텔레그램 연결 확인, 정상으로 표시합니다." : "");
                     if (send(cli, token, owner, txt)) trialPassed();
